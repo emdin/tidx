@@ -76,6 +76,7 @@ pub async fn run(args: Args) -> Result<()> {
     });
 
     let pools: SharedPools = Arc::new(RwLock::new(HashMap::new()));
+    let query_pools: SharedPools = Arc::new(RwLock::new(HashMap::new()));
     let write_pools: SharedPools = Arc::new(RwLock::new(HashMap::new()));
     let rpc_clients: SharedRpcClients = Arc::new(RwLock::new(HashMap::new()));
     let clickhouse_configs: SharedClickHouseConfigs = Arc::new(RwLock::new(HashMap::new()));
@@ -125,6 +126,10 @@ pub async fn run(args: Args) -> Result<()> {
             None => throttled_pool.pool.clone(),
         };
         pools.write().await.insert(chain.chain_id, api_pool);
+        query_pools
+            .write()
+            .await
+            .insert(chain.chain_id, public_query_pool(chain).await?);
         write_pools
             .write()
             .await
@@ -149,6 +154,7 @@ pub async fn run(args: Args) -> Result<()> {
 
             let router = api::router_shared(
                 Arc::clone(&pools),
+                Arc::clone(&query_pools),
                 Arc::clone(&write_pools),
                 Arc::clone(&rpc_clients),
                 default_chain_id,
@@ -177,6 +183,7 @@ pub async fn run(args: Args) -> Result<()> {
         }
 
         let pools_for_watcher = Arc::clone(&pools);
+        let query_pools_for_watcher = Arc::clone(&query_pools);
         let write_pools_for_watcher = Arc::clone(&write_pools);
         let rpc_clients_for_watcher = Arc::clone(&rpc_clients);
         let clickhouse_configs_for_watcher = Arc::clone(&clickhouse_configs);
@@ -203,6 +210,17 @@ pub async fn run(args: Args) -> Result<()> {
                             .write()
                             .await
                             .insert(event.chain.chain_id, api_pool);
+                        match public_query_pool(&event.chain).await {
+                            Ok(pool) => {
+                                query_pools_for_watcher
+                                    .write()
+                                    .await
+                                    .insert(event.chain.chain_id, pool);
+                            }
+                            Err(e) => {
+                                error!(error = %e, chain = %event.chain.name, "Failed to create the public /query pool; /query is off for this chain");
+                            }
+                        }
                         write_pools_for_watcher
                             .write()
                             .await
@@ -229,6 +247,7 @@ pub async fn run(args: Args) -> Result<()> {
         let addr: SocketAddr = format!("{}:{}", config.http.bind, config.http.port).parse()?;
         let router = api::router_shared(
             Arc::clone(&pools),
+            Arc::clone(&query_pools),
             Arc::clone(&write_pools),
             Arc::clone(&rpc_clients),
             default_chain_id,
@@ -260,6 +279,18 @@ pub async fn run(args: Args) -> Result<()> {
     let _ = shutdown_rx.recv().await;
 
     Ok(())
+}
+
+/// Connections for public `/query` SQL, apart from the engine's and reset
+/// before each reuse (`db::create_public_query_pool`). Same credentials as the
+/// API pool.
+async fn public_query_pool(chain: &ChainConfig) -> Result<db::Pool> {
+    const SIZE: usize = 8;
+    let url = match chain.resolved_api_pg_url()? {
+        Some(url) => url,
+        None => chain.resolved_pg_url()?,
+    };
+    db::create_public_query_pool(&url, SIZE).await
 }
 
 async fn initialize_chain(

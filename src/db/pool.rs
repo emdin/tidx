@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use deadpool_postgres::{Config, Pool, Runtime};
+use deadpool_postgres::{Config, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use tokio_postgres::NoTls;
 use url::Url;
 
@@ -10,6 +10,24 @@ pub async fn create_pool(database_url: &str) -> Result<Pool> {
 
 /// Creates a pool with custom max connections
 pub async fn create_pool_with_size(database_url: &str, max_size: usize) -> Result<Pool> {
+    build_pool(database_url, max_size, RecyclingMethod::Fast).await
+}
+
+/// Pool for the public `/query` endpoint, which runs caller-written SQL. Such a
+/// statement can leave session state behind when it commits (2026-11-30:
+/// `set_config('role', 'tidx_query', false)` left a connection the sync engine
+/// then wrote with as `tidx_query`). A separate pool keeps public SQL off the
+/// engine's connections, and `Clean` recycling resets role, settings, temp
+/// objects and advisory locks before each reuse.
+pub async fn create_public_query_pool(database_url: &str, max_size: usize) -> Result<Pool> {
+    build_pool(database_url, max_size, RecyclingMethod::Clean).await
+}
+
+async fn build_pool(
+    database_url: &str,
+    max_size: usize,
+    recycling_method: RecyclingMethod,
+) -> Result<Pool> {
     ensure_database_exists(database_url).await?;
 
     // Kill idle-in-transaction connections after 60s to prevent lock contention on restart
@@ -24,6 +42,7 @@ pub async fn create_pool_with_size(database_url: &str, max_size: usize) -> Resul
 
     let mut config = Config::new();
     config.url = Some(url_with_timeout);
+    config.manager = Some(ManagerConfig { recycling_method });
     config.pool = Some(deadpool_postgres::PoolConfig {
         max_size,
         ..Default::default()

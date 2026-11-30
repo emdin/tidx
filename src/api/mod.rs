@@ -56,6 +56,9 @@ pub type SharedClickHouseConfigs = Arc<RwLock<HashMap<u64, ChainClickHouseConfig
 pub struct AppState {
     /// Map of chain_id -> pool (hot-reloadable)
     pub pools: SharedPools,
+    /// Map of chain_id -> pool that runs public `/query` SQL. Kept apart from
+    /// `pools` and reset before each reuse (`db::create_public_query_pool`).
+    pub query_pools: SharedPools,
     /// Map of chain_id -> writable pool for admin/explorer metadata operations.
     pub write_pools: SharedPools,
     /// Map of chain_id -> RPC client (hot-reloadable)
@@ -281,6 +284,11 @@ impl AppState {
         self.pools.read().await.get(&id).cloned()
     }
 
+    async fn get_query_pool(&self, chain_id: Option<u64>) -> Option<Pool> {
+        let id = chain_id.unwrap_or(self.default_chain_id);
+        self.query_pools.read().await.get(&id).cloned()
+    }
+
     async fn get_write_pool(&self, chain_id: Option<u64>) -> Option<Pool> {
         let id = chain_id.unwrap_or(self.default_chain_id);
         self.write_pools.read().await.get(&id).cloned()
@@ -439,9 +447,12 @@ pub fn router_with_options(
 ) -> Router<()> {
     let trusted_cidrs = Arc::new(parse_cidrs(&http_config.trusted_cidrs));
 
+    // `tidx up` uses `router_shared` with a separate public-query pool; this
+    // constructor (tests, embedding) runs /query on the pools it is given.
     let state = AppState {
         query_limiter: query_limiter(http_config),
         admin_token: AdminToken::from_config(http_config),
+        query_pools: Arc::new(RwLock::new(pools.clone())),
         pools: Arc::new(RwLock::new(pools)),
         write_pools: Arc::new(RwLock::new(write_pools)),
         rpc_clients: Arc::new(RwLock::new(rpc_clients)),
@@ -459,6 +470,7 @@ pub fn router_with_options(
 
 pub fn router_shared(
     pools: SharedPools,
+    query_pools: SharedPools,
     write_pools: SharedPools,
     rpc_clients: SharedRpcClients,
     default_chain_id: u64,
@@ -474,6 +486,7 @@ pub fn router_shared(
         query_limiter: query_limiter(http_config),
         admin_token: AdminToken::from_config(http_config),
         pools,
+        query_pools,
         write_pools,
         rpc_clients,
         default_chain_id,
@@ -980,7 +993,7 @@ async fn handle_query_once(
     params: QueryParams,
     signatures: Vec<String>,
 ) -> Response {
-    let Some(pool) = state.get_pool(Some(params.chain_id)).await else {
+    let Some(pool) = state.get_query_pool(Some(params.chain_id)).await else {
         return ApiError::BadRequest(format!("Unknown chain_id: {}", params.chain_id))
             .into_response();
     };
@@ -1108,7 +1121,7 @@ async fn handle_query_live(
     params: QueryParams,
     signatures: Vec<String>,
 ) -> Sse<KeepAliveStream<SseStream>> {
-    let pool = match state.get_pool(Some(params.chain_id)).await {
+    let pool = match state.get_query_pool(Some(params.chain_id)).await {
         Some(p) => p,
         None => {
             let stream: SseStream = Box::pin(async_stream::stream! {
@@ -1387,6 +1400,7 @@ mod tests {
     fn test_state(trusted_cidrs: Vec<(IpAddr, u8)>) -> AppState {
         AppState {
             pools: Arc::new(RwLock::new(HashMap::new())),
+            query_pools: Arc::new(RwLock::new(HashMap::new())),
             write_pools: Arc::new(RwLock::new(HashMap::new())),
             rpc_clients: Arc::new(RwLock::new(HashMap::new())),
             default_chain_id: 0,
