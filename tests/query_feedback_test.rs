@@ -119,6 +119,7 @@ async fn app_with_clickhouse(pool: &Pool, clickhouse_url: &str) -> App {
     let engine = Arc::new(tidx::clickhouse::ClickHouseEngine::new(&config, 1).unwrap());
     let pools = Arc::new(RwLock::new(HashMap::from([(1u64, pool.clone())])));
     let mut svc: IntoMakeServiceWithConnectInfo<Router, SocketAddr> = api::router_shared(
+        pools.clone(),
         pools,
         Arc::new(RwLock::new(HashMap::new())),
         Arc::new(RwLock::new(HashMap::new())),

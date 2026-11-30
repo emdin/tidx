@@ -8,6 +8,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 pub const ALLOWED_TABLES: &[&str] = &[
     "blocks",
@@ -179,6 +180,37 @@ pub fn reject_ambiguous_lexing(sql: &str, engine: SqlEngine) -> Result<()> {
             b'#' if engine == SqlEngine::ClickHouse => return reject("A '#' comment"),
             b'\\' if engine == SqlEngine::ClickHouse => return reject("A backslash"),
             _ => i += 1,
+        }
+    }
+    reject_nonplain_strings(sql)
+}
+
+/// sqlparser reads some string forms (r"...", b'...', x'...', 0x.., n'...',
+/// e'...', """...""") as one literal where Postgres and ClickHouse read an
+/// identifier and then SQL (2026-11-30: r"""...""" hid set_config). Fail
+/// closed: apart from words (plain or quoted identifiers, whose quoting the scan
+/// in `reject_ambiguous_lexing` checks), plain '...' strings and whitespace or
+/// comments, no token may contain a quote character. That also covers string
+/// kinds a later sqlparser adds. Run on the raw SQL and again on the SQL the
+/// server's own rewrites produce, just before it executes.
+pub fn reject_nonplain_strings(sql: &str) -> Result<()> {
+    let tokens = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize()
+        .map_err(|e| anyhow!("SQL could not be tokenized: {e}"))?;
+    for token in &tokens {
+        match token {
+            Token::Word(_) | Token::SingleQuotedString(_) | Token::Whitespace(_) => {}
+            Token::HexStringLiteral(_) => {
+                return Err(anyhow!(
+                    "A hex literal (a 0x... number or X'...' string) is not allowed in /query SQL; write the number in decimal, or compare a '0x...' string"
+                ));
+            }
+            other if other.to_string().contains(['\'', '"', '`']) => {
+                return Err(anyhow!(
+                    "A prefixed, raw or triple-quoted string is not allowed in /query SQL; only plain '...' strings are"
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1528,5 +1560,87 @@ mod tests {
         // a literal backslash for both parsers and stays allowed there.
         reject_ambiguous_lexing(r"SELECT num FROM blocks WHERE hash = '\xab'", SqlEngine::Postgres)
             .unwrap();
+    }
+
+    // 2026-11-30 incident: sqlparser's GenericDialect reads r"""...""" as one
+    // raw-string literal, so the validator saw `SELECT r <string> FROM t`.
+    // Postgres and ClickHouse read `r` with the alias "\" ", then the SQL in
+    // between. set_config inside it switched the role and poisoned a pooled
+    // engine connection.
+    const ATTACKS_2026_11_30: &[&str] = &[
+        r#"WITH t AS (SELECT num AS r FROM blocks) SELECT r""" ", set_config('role','tidx_app',false)::text AS a, query_to_xml('SELECT * FROM sync_state', true,false,'')::text AS b, 1 AS " """ FROM t LIMIT 1"#,
+        r#"WITH t AS (SELECT num AS r FROM blocks) SELECT r""" ", set_config('role','tidx_query',false)::text AS a, current_user::text AS b, 1 AS " """ FROM t LIMIT 1"#,
+        r#"WITH t AS (SELECT num AS R FROM blocks) SELECT r""" ", 1 AS x FROM t SETTINGS max_threads=2 --, 1 AS " """ FROM t LIMIT 1"#,
+        r#"WITH t AS (SELECT num AS R FROM blocks) SELECT r""" ", (SELECT count() FROM clusterAllReplicas('default', system.one)), 1 AS " """ FROM t LIMIT 3"#,
+    ];
+
+    #[test]
+    fn rejects_attacker_queries_from_2026_11_30_on_both_engines() {
+        for sql in ATTACKS_2026_11_30 {
+            assert!(
+                crate::service::prepare_public_sql_postgres(sql, &[]).is_err(),
+                "postgres must reject: {sql}"
+            );
+            assert!(
+                crate::clickhouse::ClickHouseEngine::prepare_public_sql(sql, &[], 100).is_err(),
+                "clickhouse must reject: {sql}"
+            );
+        }
+    }
+
+    // Any string literal sqlparser reads other than as a plain '...' (prefixed,
+    // raw, byte, hex, national, escape, triple-quoted) can end somewhere the
+    // database disagrees with, so only plain '...' strings pass.
+    #[test]
+    fn rejects_prefixed_raw_and_triple_quoted_strings_on_both_engines() {
+        for engine in [SqlEngine::Postgres, SqlEngine::ClickHouse] {
+            for sql in [
+                r#"SELECT r"x" FROM blocks"#,
+                r#"SELECT R"x" FROM blocks"#,
+                "SELECT r'x' FROM blocks",
+                "SELECT b'01' FROM blocks",
+                r#"SELECT B"x" FROM blocks"#,
+                "SELECT x'ab' FROM blocks",
+                "SELECT X'ab' FROM blocks",
+                "SELECT n'x' FROM blocks",
+                "SELECT N'x' FROM blocks",
+                "SELECT e'x' FROM blocks",
+                r#"SELECT r""" ", 1 AS " """ FROM blocks"#,
+                r#"SELECT b""" ", 1 AS " """ FROM blocks"#,
+                "SELECT r''' ', 1 AS ' ''' FROM blocks",
+            ] {
+                assert!(
+                    reject_ambiguous_lexing(sql, engine).is_err(),
+                    "{engine:?} must reject: {sql}"
+                );
+            }
+        }
+    }
+
+    // sqlparser reads `0xff` as a hex string token too, and used to re-render it
+    // as X'ff'; say what to write instead of naming a string the caller never wrote.
+    #[test]
+    fn hex_numbers_get_their_own_message() {
+        for engine in [SqlEngine::Postgres, SqlEngine::ClickHouse] {
+            let err = reject_ambiguous_lexing("SELECT num FROM blocks WHERE gas_used > 0xff", engine)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("hex literal") && err.contains("decimal"), "{err}");
+        }
+    }
+
+    #[test]
+    fn single_letter_names_next_to_plain_strings_still_pass() {
+        for engine in [SqlEngine::Postgres, SqlEngine::ClickHouse] {
+            for sql in [
+                "SELECT num AS r FROM blocks WHERE miner = 'x'",
+                "SELECT b.num FROM blocks b WHERE b.miner = 'x'",
+                "SELECT 'r' AS r, 'b' AS b, 'x' AS x, 'n' AS n FROM blocks",
+                "SELECT num FROM blocks WHERE miner = ''''",
+                r#"SELECT "r", "b" FROM blocks"#,
+            ] {
+                reject_ambiguous_lexing(sql, engine).unwrap_or_else(|e| panic!("{engine:?} {sql}: {e}"));
+            }
+        }
     }
 }
