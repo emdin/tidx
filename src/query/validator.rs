@@ -182,29 +182,38 @@ pub fn reject_ambiguous_lexing(sql: &str, engine: SqlEngine) -> Result<()> {
             _ => i += 1,
         }
     }
-    // sqlparser reads some string forms (r"...", b'...', x'...', n'...', e'...',
-    // """...""") as one literal where Postgres and ClickHouse read an identifier
-    // and then SQL (2026-11-30: r"""...""" hid set_config). Only plain '...'
-    // passes; any other string token, including kinds a later sqlparser adds, is
-    // rejected.
+    reject_nonplain_strings(sql)
+}
+
+/// sqlparser reads some string forms (r"...", b'...', x'...', 0x.., n'...',
+/// e'...', """...""") as one literal where Postgres and ClickHouse read an
+/// identifier and then SQL (2026-11-30: r"""...""" hid set_config). Fail
+/// closed: apart from words (plain or quoted identifiers, whose quoting the scan
+/// in `reject_ambiguous_lexing` checks), plain '...' strings and whitespace or
+/// comments, no token may contain a quote character. That also covers string
+/// kinds a later sqlparser adds. Run on the raw SQL and again on the SQL the
+/// server's own rewrites produce, just before it executes.
+pub fn reject_nonplain_strings(sql: &str) -> Result<()> {
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize()
         .map_err(|e| anyhow!("SQL could not be tokenized: {e}"))?;
-    if tokens
-        .iter()
-        .any(|t| is_string_literal(t) && !matches!(t, Token::SingleQuotedString(_)))
-    {
-        return reject("A prefixed, raw or triple-quoted string (only plain '...' strings are)");
+    for token in &tokens {
+        match token {
+            Token::Word(_) | Token::SingleQuotedString(_) | Token::Whitespace(_) => {}
+            Token::HexStringLiteral(_) => {
+                return Err(anyhow!(
+                    "A hex literal (a 0x... number or X'...' string) is not allowed in /query SQL; write the number in decimal, or compare a '0x...' string"
+                ));
+            }
+            other if other.to_string().contains(['\'', '"', '`']) => {
+                return Err(anyhow!(
+                    "A prefixed, raw or triple-quoted string is not allowed in /query SQL; only plain '...' strings are"
+                ));
+            }
+            _ => {}
+        }
     }
     Ok(())
-}
-
-/// Every sqlparser string-literal token kind is named `...String` or
-/// `...StringLiteral`; going by the name also covers kinds added later.
-fn is_string_literal(token: &Token) -> bool {
-    let debug = format!("{token:?}");
-    let name = debug.split(['(', '{', ' ']).next().unwrap_or_default();
-    name.ends_with("String") || name.ends_with("StringLiteral")
 }
 
 /// Second pass over the whole statement that does not depend on the match arms
@@ -1605,6 +1614,18 @@ mod tests {
                     "{engine:?} must reject: {sql}"
                 );
             }
+        }
+    }
+
+    // sqlparser reads `0xff` as a hex string token too, and used to re-render it
+    // as X'ff'; say what to write instead of naming a string the caller never wrote.
+    #[test]
+    fn hex_numbers_get_their_own_message() {
+        for engine in [SqlEngine::Postgres, SqlEngine::ClickHouse] {
+            let err = reject_ambiguous_lexing("SELECT num FROM blocks WHERE gas_used > 0xff", engine)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("hex literal") && err.contains("decimal"), "{err}");
         }
     }
 

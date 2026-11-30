@@ -218,7 +218,13 @@ pub async fn run(args: Args) -> Result<()> {
                                     .insert(event.chain.chain_id, pool);
                             }
                             Err(e) => {
-                                error!(error = %e, chain = %event.chain.name, "Failed to create the public /query pool; /query is off for this chain");
+                                // Drop any pool from before the reload rather
+                                // than keep serving on old credentials.
+                                query_pools_for_watcher
+                                    .write()
+                                    .await
+                                    .remove(&event.chain.chain_id);
+                                error!(error = %e, chain = %event.chain.name, "Failed to create the public /query pool; /query answers 'Unknown chain_id' for this chain until it is fixed");
                             }
                         }
                         write_pools_for_watcher
@@ -283,9 +289,10 @@ pub async fn run(args: Args) -> Result<()> {
 
 /// Connections for public `/query` SQL, apart from the engine's and reset
 /// before each reuse (`db::create_public_query_pool`). Same credentials as the
-/// API pool.
+/// API pool. 16 is twice the ~8 connections the shared pool's budget planned
+/// for API queries (db/pool.rs).
 async fn public_query_pool(chain: &ChainConfig) -> Result<db::Pool> {
-    const SIZE: usize = 8;
+    const SIZE: usize = 16;
     let url = match chain.resolved_api_pg_url()? {
         Some(url) => url,
         None => chain.resolved_pg_url()?,

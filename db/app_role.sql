@@ -119,3 +119,10 @@ BEGIN
         EXECUTE format('ALTER %s %s OWNER TO tidx_app', r.kind, r.obj);
     END LOOP;
 END $$;
+
+-- 2026-11-30: a /query validator gap ran set_config('role', 'tidx_app', false)
+-- inside the public transaction, undoing its SET LOCAL ROLE tidx_query, and a
+-- committed one left a pooled connection as tidx_query. Nothing tidx runs as
+-- tidx_app or tidx_query calls set_config (it uses SET statements, which need no
+-- EXECUTE right); pg_dump runs as the superuser, which keeps it.
+REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM PUBLIC;

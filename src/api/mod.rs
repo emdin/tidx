@@ -1099,7 +1099,9 @@ fn query_failure(
         });
         return (StatusCode::REQUEST_TIMEOUT, Json(body)).into_response();
     }
-    let status = if e.is::<crate::clickhouse::ClickHouseUnreachable>() {
+    let status = if e.is::<crate::clickhouse::ClickHouseUnreachable>()
+        || e.is::<crate::service::QueryPoolBusy>()
+    {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::UNPROCESSABLE_ENTITY

@@ -174,16 +174,16 @@ pub struct QueryTimeout;
 /// Open the transaction untrusted `/query` SQL runs in: read-only, with the
 /// caller's timeout, as the unprivileged `tidx_query` role (db/query_role.sql).
 ///
-/// Everything is SET LOCAL so it dies with the transaction. The pool is shared
-/// with the sync engine: a session-level `statement_timeout` once leaked to its
-/// gap scans (2026-09-14), and a leaked role would break its writes. If the
-/// future is dropped mid-query, the Transaction's Drop rolls back and the
-/// settings with it.
+/// Everything is SET LOCAL so it dies with the transaction, and the transaction
+/// is always rolled back (`run_public_sql_postgres`). A session-level setting
+/// once leaked to the engine's gap scans (2026-09-14), and a committed
+/// `set_config('role', 'tidx_query', false)` broke its writes (2026-11-30);
+/// `tidx up` also runs public SQL on its own resetting pool.
 ///
-/// The role switch is what stops a validator bypass from reaching superuser-only
-/// functions (2026-11-06: pg_read_file / lo_export led to code execution). A
-/// superuser session could switch back with `set_config('role', ...)`, so that
-/// function must stay off the validator allowlist.
+/// The role switch is what stops a validator bypass from reaching what the
+/// session role owns or can do (2026-11-06: pg_read_file / lo_export as the
+/// superuser). `set_config('role', ...)` would switch back, so it stays off the
+/// validator allowlist, and db/app_role.sql revokes it from PUBLIC.
 pub async fn begin_public_query(
     conn: &mut deadpool_postgres::Object,
     timeout_ms: u64,
@@ -242,37 +242,38 @@ pub fn prepare_public_sql_postgres(sql: &str, signatures: &[&str]) -> Result<Str
     Ok(sql)
 }
 
-/// Execute a query on PostgreSQL.
-pub async fn execute_query_postgres(
+/// No connection for a public query became free within its time limit.
+#[derive(Debug, thiserror::Error)]
+#[error("All public query connections are busy; retry shortly")]
+pub struct QueryPoolBusy;
+
+/// Run SQL that `prepare_public_sql_postgres` has already checked, in the
+/// public transaction (`begin_public_query`), and return its rows and column
+/// types. Waiting for a connection counts against the caller's time limit, so a
+/// busy pool answers `QueryPoolBusy` instead of hanging.
+#[doc(hidden)]
+pub async fn run_public_sql_postgres(
     pool: &Pool,
     sql: &str,
-    signatures: &[&str],
-    options: &QueryOptions,
-) -> Result<QueryResult> {
-    let sql = prepare_public_sql_postgres(sql, signatures)?;
+    timeout_ms: u64,
+) -> Result<(Vec<tokio_postgres::Row>, Vec<(String, tokio_postgres::types::Type)>)> {
+    let wait = std::time::Duration::from_millis(timeout_ms);
+    let mut conn = match tokio::time::timeout(wait, pool.get()).await {
+        Ok(conn) => conn?,
+        Err(_) => return Err(QueryPoolBusy.into()),
+    };
+    let tx = begin_public_query(&mut conn, timeout_ms).await?;
 
-    // Append a LIMIT when absent and clamp any explicit LIMIT to the cap. When
-    // the server imposes it, one extra row is fetched to tell a cut result from
-    // one that fit.
-    let (sql, imposed) = crate::query::enforce_limit_probe(&sql, options.limit, HARD_LIMIT_MAX);
-
-    // Convert '0x...' hex literals to '\x...' bytea literals for PostgreSQL
-    // Only replace hex values (40+ chars), not short '0x' prefixes used in concat()
-    let sql = crate::query::convert_hex_literals_postgres(&sql);
-
-    let mut conn = pool.get().await?;
-    let tx = begin_public_query(&mut conn, options.timeout_ms).await?;
-
-    let start = Instant::now();
+    let query_start = Instant::now();
     let result = tokio::time::timeout(
-        std::time::Duration::from_millis(options.timeout_ms + 100),
-        tx.query(&sql, &[]),
+        std::time::Duration::from_millis(timeout_ms + 100),
+        tx.query(sql, &[]),
     )
     .await;
 
     let rows = match result {
         Ok(Ok(rows)) => {
-            metrics::record_query_duration(start.elapsed());
+            metrics::record_query_duration(query_start.elapsed());
             rows
         }
         // statement_timeout and lock_timeout cancels, by SQLSTATE: the message
@@ -295,7 +296,7 @@ pub async fn execute_query_postgres(
     // Get columns from result (even if empty, prepared statement has column info)
     let columns: Vec<(String, tokio_postgres::types::Type)> = if rows.is_empty() {
         // For empty results, prepare statement to get column metadata
-        tx.prepare(&sql)
+        tx.prepare(sql)
             .await
             .ok()
             .map(|s| {
@@ -312,7 +313,35 @@ pub async fn execute_query_postgres(
             .map(|c| (c.name().to_string(), c.type_().clone()))
             .collect()
     };
-    tx.commit().await?;
+    // Rolled back, never committed: the transaction is read-only, and a commit
+    // would only keep session state a statement set, as the committed
+    // `set_config('role', 'tidx_query', false)` of 2026-11-30 did.
+    tx.rollback().await?;
+    Ok((rows, columns))
+}
+
+/// Execute a query on PostgreSQL.
+pub async fn execute_query_postgres(
+    pool: &Pool,
+    sql: &str,
+    signatures: &[&str],
+    options: &QueryOptions,
+) -> Result<QueryResult> {
+    let sql = prepare_public_sql_postgres(sql, signatures)?;
+
+    // Append a LIMIT when absent and clamp any explicit LIMIT to the cap. When
+    // the server imposes it, one extra row is fetched to tell a cut result from
+    // one that fit.
+    let (sql, imposed) = crate::query::enforce_limit_probe(&sql, options.limit, HARD_LIMIT_MAX);
+
+    // Convert '0x...' hex literals to '\x...' bytea literals for PostgreSQL
+    // Only replace hex values (40+ chars), not short '0x' prefixes used in concat()
+    let sql = crate::query::convert_hex_literals_postgres(&sql);
+    // Again on what actually runs: the steps above rewrite and re-render it.
+    crate::query::reject_nonplain_strings(&sql)?;
+
+    let start = Instant::now();
+    let (rows, columns) = run_public_sql_postgres(pool, &sql, options.timeout_ms).await?;
 
     // An unrenderable column or value would otherwise come back as nulls that
     // look like data. Checked by type, so it fails the same with or without rows.

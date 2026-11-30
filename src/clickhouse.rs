@@ -14,7 +14,7 @@ use tracing::{error, warn};
 use crate::config::ClickHouseConfig;
 use crate::query::{
     enforce_limit_probe, extract_raw_column_predicates, normalize_hex_literals_clickhouse,
-    reject_ambiguous_lexing, validate_query_with_cap, EventSignature, SqlEngine,
+    reject_ambiguous_lexing, reject_nonplain_strings, validate_query_with_cap, EventSignature, SqlEngine,
     HARD_LIMIT_CLICKHOUSE,
 };
 
@@ -141,7 +141,10 @@ impl ClickHouseEngine {
         reject_ambiguous_lexing(sql, SqlEngine::ClickHouse)?;
         let sql = Self::wrap_signatures(sql, signatures)?;
         validate_query_with_cap(&sql, HARD_LIMIT_CLICKHOUSE)?;
-        Ok(enforce_limit_probe(&sql, limit, HARD_LIMIT_CLICKHOUSE))
+        let (sql, imposed) = enforce_limit_probe(&sql, limit, HARD_LIMIT_CLICKHOUSE);
+        // Again on what actually runs: the limit probe re-renders the SQL.
+        reject_nonplain_strings(&sql)?;
+        Ok((sql, imposed))
     }
 
     /// Public `/query` entry point: validated + capped, then executed.

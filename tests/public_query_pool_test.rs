@@ -28,17 +28,39 @@ fn database_url() -> String {
     std::env::var("DATABASE_URL").expect("DATABASE_URL must be set")
 }
 
+const TEST_ROLE: &str = "tidx_pool_test_role";
+
+/// A cluster-wide role the tests switch to, dropped again by `drop_test_role`.
+async fn create_test_role(pool: &Pool) {
+    let c = pool.get().await.unwrap();
+    c.batch_execute(&format!(
+        "DO $$ BEGIN CREATE ROLE {TEST_ROLE} NOLOGIN; \
+         EXCEPTION WHEN duplicate_object THEN NULL; END $$;"
+    ))
+    .await
+    .unwrap();
+}
+
+/// Closes `pool` first: a pooled session still using the role would keep it.
+async fn drop_test_role(pool: Pool) {
+    pool.close();
+    let admin = db::create_pool_with_size(&database_url(), 1).await.unwrap();
+    let c = admin.get().await.unwrap();
+    let _ = c
+        .batch_execute(&format!("DROP ROLE IF EXISTS {TEST_ROLE}"))
+        .await;
+}
+
 /// Leaves the session the way the attacker's committed query did.
 async fn leave_session_state_behind(pool: &Pool) {
+    create_test_role(pool).await;
     let c = pool.get().await.unwrap();
-    c.batch_execute(
-        "DO $$ BEGIN CREATE ROLE tidx_pool_test_role NOLOGIN; \
-         EXCEPTION WHEN duplicate_object THEN NULL; END $$; \
-         BEGIN; \
+    c.batch_execute(&format!(
+        "BEGIN; \
          SELECT set_config('tidx_test.marker', 'left-behind', false); \
-         SELECT set_config('role', 'tidx_pool_test_role', false); \
-         COMMIT;",
-    )
+         SELECT set_config('role', '{TEST_ROLE}', false); \
+         COMMIT;"
+    ))
     .await
     .unwrap();
 }
@@ -63,7 +85,8 @@ async fn a_shared_pool_hands_on_whatever_state_the_last_query_left() {
     let pool = db::create_pool_with_size(&database_url(), 1).await.unwrap();
     leave_session_state_behind(&pool).await;
     let (current, _, marker) = next_session(&pool).await;
-    assert_eq!(current, "tidx_pool_test_role");
+    drop_test_role(pool).await;
+    assert_eq!(current, TEST_ROLE);
     assert_eq!(marker.as_deref(), Some("left-behind"));
 }
 
@@ -75,8 +98,66 @@ async fn the_public_query_pool_resets_each_connection_before_reuse() {
         .unwrap();
     leave_session_state_behind(&pool).await;
     let (current, session, marker) = next_session(&pool).await;
+    drop_test_role(pool).await;
     assert_eq!(current, session, "role reset");
     assert_eq!(marker, None, "settings reset");
+}
+
+// The public transaction is read-only, so it has nothing to commit. Rolling it
+// back also undoes any session state a statement set, whatever pool it ran on
+// (the CLI and embedded routers don't use the resetting pool).
+#[tokio::test]
+#[serial(db)]
+async fn a_public_query_leaves_no_session_state_even_on_a_plain_pool() {
+    let _db = TestDb::empty().await;
+    let pool = db::create_pool_with_size(&database_url(), 1).await.unwrap();
+    create_test_role(&pool).await;
+    // db/app_role.sql revokes set_config from PUBLIC (engine_non_superuser_test
+    // may have run it here); this test needs the leak it guards against.
+    let set_config = "pg_catalog.set_config(text, text, boolean)";
+    pool.get()
+        .await
+        .unwrap()
+        .batch_execute(&format!("GRANT EXECUTE ON FUNCTION {set_config} TO tidx_query"))
+        .await
+        .unwrap();
+    let ran = tidx::service::run_public_sql_postgres(
+        &pool,
+        &format!(
+            "SELECT set_config('tidx_test.marker', 'left-behind', false) AS m, \
+             set_config('role', '{TEST_ROLE}', false) AS r"
+        ),
+        5_000,
+    )
+    .await;
+    let (current, session, marker) = next_session(&pool).await;
+    pool.get()
+        .await
+        .unwrap()
+        .batch_execute(&format!("REVOKE EXECUTE ON FUNCTION {set_config} FROM tidx_query"))
+        .await
+        .unwrap();
+    drop_test_role(pool).await;
+    ran.unwrap();
+    assert_eq!(current, session, "role left behind");
+    assert_eq!(marker, None, "setting left behind");
+}
+
+// /query used to share the engine's 48-connection pool; its own pool is
+// smaller, so a caller who fills it must get an answer, not an endless wait.
+#[tokio::test]
+#[serial(db)]
+async fn a_full_public_pool_answers_busy_within_the_time_limit() {
+    let _db = TestDb::empty().await;
+    let pool = db::create_public_query_pool(&database_url(), 1).await.unwrap();
+    let held = pool.get().await.unwrap();
+    let started = std::time::Instant::now();
+    let err = tidx::service::run_public_sql_postgres(&pool, "SELECT 1 AS one", 300)
+        .await
+        .unwrap_err();
+    assert!(err.is::<tidx::service::QueryPoolBusy>(), "{err:#}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    drop(held);
 }
 
 #[tokio::test]
