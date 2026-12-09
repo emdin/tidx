@@ -266,7 +266,11 @@ impl ClickHouseEngine {
             return Err(crate::service::QueryTimeout.into());
         }
         if !status.is_success() {
-            return Err(clickhouse_error(&exception_text(&json_response), code.as_deref()));
+            return Err(clickhouse_error(
+                &exception_text(&json_response),
+                code.as_deref(),
+                access,
+            ));
         }
 
         if json_response.trim().is_empty() {
@@ -285,7 +289,7 @@ impl ClickHouseEngine {
         // An error after rows were already sent arrives as a 200 whose JSON ends
         // with `exception`; the rows before it are not a result.
         if let Some(exception) = parsed.get("exception").and_then(|e| e.as_str()) {
-            return Err(clickhouse_error(exception, code.as_deref()));
+            return Err(clickhouse_error(exception, code.as_deref(), access));
         }
 
         let meta = parsed.get("meta").and_then(|m| m.as_array());
@@ -359,13 +363,22 @@ fn exception_text(body: &str) -> String {
         .unwrap_or_else(|| body.trim().to_string())
 }
 
-/// Code 159 is TIMEOUT_EXCEEDED. Read from the response header or the start of
-/// the exception, never from words elsewhere in it, which can quote the SQL.
-fn clickhouse_error(exception: &str, code: Option<&str>) -> anyhow::Error {
-    if code == Some("159") || exception.trim_start().starts_with("Code: 159.") {
-        crate::service::QueryTimeout.into()
-    } else {
-        anyhow!("ClickHouse query failed: {exception}")
+/// Read the code from the response header or the start of the exception, never
+/// from words elsewhere in it, which can quote the SQL. 159 is TIMEOUT_EXCEEDED.
+/// For a public query, ACCESS_DENIED (497), UNKNOWN_TABLE (60),
+/// UNKNOWN_DATABASE (81) and DATABASE_ACCESS_DENIED (291) all read the same, so
+/// the text can't tell which tables or databases exist.
+fn clickhouse_error(exception: &str, code: Option<&str>, access: Access) -> anyhow::Error {
+    let code = code.map(str::to_owned).or_else(|| {
+        let rest = exception.trim_start().strip_prefix("Code: ")?;
+        Some(rest.split('.').next()?.to_owned())
+    });
+    match (code.as_deref(), access) {
+        (Some("159"), _) => crate::service::QueryTimeout.into(),
+        (Some("497" | "60" | "81" | "291"), Access::Public { .. }) => {
+            anyhow!(crate::service::NOT_READABLE)
+        }
+        _ => anyhow!("ClickHouse query failed: {exception}"),
     }
 }
 
@@ -448,11 +461,19 @@ mod tests {
 
     #[test]
     fn only_code_159_is_a_timeout() {
-        let timeout = clickhouse_error("Code: 159. DB::Exception: Timeout exceeded: elapsed 5 seconds", None);
+        let timeout = clickhouse_error(
+            "Code: 159. DB::Exception: Timeout exceeded: elapsed 5 seconds",
+            None,
+            Access::Trusted,
+        );
         assert!(timeout.is::<crate::service::QueryTimeout>());
-        let by_header = clickhouse_error("whatever", Some("159"));
+        let by_header = clickhouse_error("whatever", Some("159"), Access::Trusted);
         assert!(by_header.is::<crate::service::QueryTimeout>());
-        let quoted = clickhouse_error("Code: 60. DB::Exception: Table Timeout_exceeded doesn't exist", Some("60"));
+        let quoted = clickhouse_error(
+            "Code: 60. DB::Exception: Table Timeout_exceeded doesn't exist",
+            Some("60"),
+            Access::Trusted,
+        );
         assert!(!quoted.is::<crate::service::QueryTimeout>());
         assert!(quoted.to_string().contains("Code: 60"), "{quoted}");
     }
@@ -731,6 +752,43 @@ mod tests {
             .expect_err("an unknown identifier is an error");
         assert!(err.downcast_ref::<crate::service::QueryTimeout>().is_none(), "{err:#}");
         assert!(format!("{err:#}").contains("Code: 47"), "{err:#}");
+    }
+
+    /// "Not enough privileges" vs "doesn't exist" would tell a public caller
+    /// which tables and databases exist (2026-12-09 incident), so both read
+    /// the same. Trusted callers still see ClickHouse's text.
+    #[tokio::test]
+    async fn denied_and_missing_objects_read_the_same_to_the_public() {
+        let exceptions = [
+            "Code: 497. DB::Exception: tidx_query: Not enough privileges. To execute this query, it's necessary \
+             to have the grant SELECT(name) ON system.tables. (ACCESS_DENIED)",
+            "Code: 60. DB::Exception: Unknown table expression identifier 'secret_table' in scope \
+             SELECT * FROM secret_table. (UNKNOWN_TABLE)",
+            "Code: 81. DB::Exception: Database secret_db does not exist. (UNKNOWN_DATABASE)",
+            "Code: 291. DB::Exception: Database secret_db is not accessible. (DATABASE_ACCESS_DENIED)",
+        ];
+        for exception in exceptions {
+            let body = serde_json::json!({"exception": exception}).to_string();
+            let (url, _) = spawn_canned("404 Not Found", body).await;
+            let engine = engine_at(&url);
+
+            let public = engine
+                .query_public("SELECT num FROM blocks", &[], 10, None)
+                .await
+                .expect_err("an error")
+                .to_string();
+            assert_eq!(public, crate::service::NOT_READABLE, "{exception}");
+
+            let trusted = engine
+                .query("SELECT 1", &[])
+                .await
+                .expect_err("an error")
+                .to_string();
+            assert!(
+                trusted.contains(exception),
+                "trusted callers keep the text: {trusted}"
+            );
+        }
     }
 
     #[tokio::test]
