@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use anyhow::{Result, anyhow};
 use sqlparser::ast::{
     ArrayElemTypeDef, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    ObjectName, Query, SetExpr, Statement, TableFactor, TableWithJoins, Visit, Visitor,
+    Ident, ObjectName, Query, SetExpr, Statement, TableFactor, TableWithJoins, Visit, Visitor,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -98,8 +98,7 @@ pub fn validate_query_with_cap(sql: &str, cap: i64) -> Result<()> {
 
     match stmt {
         Statement::Query(query) => {
-            let cte_names = extract_cte_names(query);
-            validate_query_ast(query, &cte_names, 0)?;
+            validate_query_ast(query, &HashSet::new(), 0)?;
             reject_hidden_calls(stmt)?;
             validate_limit_clause(query, cap)
         }
@@ -221,36 +220,39 @@ pub fn reject_nonplain_strings(sql: &str) -> Result<()> {
 /// table function may appear. A missed arm (2026-11-06: the left side of
 /// `= ANY(...)`) then cannot reopen the hole on its own.
 fn reject_hidden_calls(stmt: &Statement) -> Result<()> {
-    struct CteNames(HashSet<String>);
-
-    impl Visitor for CteNames {
-        type Break = ();
-
-        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-            self.0.extend(extract_cte_names(query));
-            ControlFlow::Continue(())
-        }
+    /// CTE names of the queries enclosing the node being visited, innermost
+    /// last. A name only counts inside the query whose WITH defines it.
+    struct HiddenCalls {
+        scopes: Vec<HashSet<String>>,
     }
 
-    struct HiddenCalls<'a> {
-        cte_names: &'a HashSet<String>,
-    }
-
-    impl Visitor for HiddenCalls<'_> {
+    impl Visitor for HiddenCalls {
         type Break = String;
 
         // Clauses the first pass never looks at (DISTINCT ON, QUALIFY, named
         // WINDOW, PREWHERE, ...) can hold subqueries: every table must still
         // be allowlisted.
         fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<String> {
-            match validate_table_name(relation, self.cte_names) {
+            let visible: HashSet<String> = self.scopes.iter().flatten().cloned().collect();
+            match validate_table_name(relation, &visible) {
                 Ok(()) => ControlFlow::Continue(()),
                 Err(e) => ControlFlow::Break(e.to_string()),
             }
         }
 
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<String> {
+            self.scopes.pop();
+            ControlFlow::Continue(())
+        }
+
         // SETTINGS would let a caller change ClickHouse settings under readonly=2.
         fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
+            if let Some(with) = &query.with {
+                if let Some(cte) = with.cte_tables.iter().find(|cte| is_system_name(&cte.alias.name)) {
+                    return ControlFlow::Break(format!("CTE name '{}' is not allowed", cte.alias.name.value));
+                }
+            }
+            self.scopes.push(extract_cte_names(query));
             if query.settings.is_some()
                 || query.format_clause.is_some()
                 || query.for_clause.is_some()
@@ -296,9 +298,7 @@ fn reject_hidden_calls(stmt: &Statement) -> Result<()> {
         }
     }
 
-    let mut ctes = CteNames(HashSet::new());
-    let _ = stmt.visit(&mut ctes);
-    match stmt.visit(&mut HiddenCalls { cte_names: &ctes.0 }) {
+    match stmt.visit(&mut HiddenCalls { scopes: Vec::new() }) {
         ControlFlow::Break(reason) => Err(anyhow!(reason)),
         ControlFlow::Continue(()) => Ok(()),
     }
@@ -338,10 +338,41 @@ fn extract_cte_names(query: &Query) -> HashSet<String> {
     let mut names = HashSet::new();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            names.insert(cte.alias.name.value.to_lowercase());
+            names.insert(ident_key(&cte.alias.name));
         }
     }
     names
+}
+
+/// The name Postgres looks up: unquoted identifiers fold to lower case,
+/// quoted ones keep their case.
+fn ident_key(ident: &Ident) -> String {
+    match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_lowercase(),
+    }
+}
+
+fn is_system_name(ident: &Ident) -> bool {
+    let lower = ident.value.to_lowercase();
+    lower.starts_with("pg_") || lower == "information_schema" || lower == "system"
+}
+
+fn check_cte_name(name: &Ident) -> Result<()> {
+    if is_system_name(name) {
+        return Err(anyhow!("CTE name '{}' is not allowed", name.value));
+    }
+    Ok(())
+}
+
+/// Schemas a qualified table name may use: Postgres `public`, or a chain's
+/// ClickHouse database `tidx_<chain id>`.
+fn is_allowed_schema(ident: &Ident) -> bool {
+    let key = ident_key(ident);
+    key == "public"
+        || key
+            .strip_prefix("tidx_")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn validate_query_ast(query: &Query, cte_names: &HashSet<String>, depth: usize) -> Result<()> {
@@ -371,15 +402,15 @@ fn validate_query_ast(query: &Query, cte_names: &HashSet<String>, depth: usize) 
         return Err(anyhow!("FETCH clause is not allowed, use LIMIT instead"));
     }
 
+    // Without RECURSIVE, a CTE body sees only the CTEs listed before it; a
+    // later sibling's name resolves to a real relation.
     let mut all_cte_names = cte_names.clone();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            all_cte_names.insert(cte.alias.name.value.to_lowercase());
+            check_cte_name(&cte.alias.name)?;
+            validate_query_ast(&cte.query, &all_cte_names, depth + 1)?;
+            all_cte_names.insert(ident_key(&cte.alias.name));
         }
-    }
-
-    for cte in &query.with.as_ref().map_or(vec![], |w| w.cte_tables.clone()) {
-        validate_query_ast(&cte.query, &all_cte_names, depth + 1)?;
     }
 
     validate_set_expr(&query.body, &all_cte_names, depth)?;
@@ -568,50 +599,31 @@ fn validate_table_factor(
     }
 }
 
+/// A table reference passes if it names an allowlisted table, bare or in an
+/// allowed schema, or is an unqualified name of a CTE in scope. A qualified
+/// name never refers to a CTE (2026-12-09: `WITH x AS (...) SELECT * FROM
+/// public.x` read the real `x`).
 fn validate_table_name(name: &ObjectName, cte_names: &HashSet<String>) -> Result<()> {
-    let full_name = name.to_string().to_lowercase();
-
-    const BLOCKED_SCHEMAS: &[&str] = &["pg_catalog", "information_schema", "pg_temp", "pg_toast"];
-
-    for schema in BLOCKED_SCHEMAS {
-        if full_name.starts_with(schema) {
-            return Err(anyhow!(
-                "Access to system catalog '{schema}' is not allowed"
-            ));
-        }
-    }
-
-    const BLOCKED_TABLES: &[&str] = &[
-        "pg_stat_activity",
-        "pg_settings",
-        "pg_user",
-        "pg_shadow",
-        "pg_authid",
-        "pg_roles",
-    ];
-
-    for table in BLOCKED_TABLES {
-        if full_name.contains(table) {
-            return Err(anyhow!("Access to table '{table}' is not allowed"));
-        }
-    }
-
-    let bare_name = name
+    let parts: Vec<&Ident> = name
         .0
-        .last()
-        .and_then(|part| part.as_ident())
-        .map(|ident| ident.value.to_lowercase())
-        .unwrap_or_default();
+        .iter()
+        .map(|part| part.as_ident())
+        .collect::<Option<_>>()
+        .ok_or_else(|| anyhow!("Table reference '{name}' is not allowed"))?;
+    let Some((table, qualifiers)) = parts.split_last() else {
+        return Err(anyhow!("Empty table name"));
+    };
 
-    if ALLOWED_TABLES.contains(&bare_name.as_str()) {
-        return Ok(());
+    if let Some(part) = parts.iter().find(|part| is_system_name(part)) {
+        return Err(anyhow!("Access to system catalog '{}' is not allowed", part.value));
     }
 
-    if cte_names.contains(&bare_name) {
-        return Ok(());
+    let key = ident_key(table);
+    match qualifiers {
+        [] if ALLOWED_TABLES.contains(&key.as_str()) || cte_names.contains(&key) => Ok(()),
+        [schema] if is_allowed_schema(schema) && ALLOWED_TABLES.contains(&key.as_str()) => Ok(()),
+        _ => Err(anyhow!("Access to table '{name}' is not allowed")),
     }
-
-    Err(anyhow!("Access to table '{bare_name}' is not allowed"))
 }
 
 /// Reject-by-default expression validation.
@@ -964,6 +976,105 @@ mod tests {
     #[test]
     fn test_select_with_cte() {
         assert!(validate_query("WITH t AS (SELECT * FROM blocks) SELECT * FROM t").is_ok());
+    }
+
+    // 2026-12-09 incident: a CTE named like the target let a schema-qualified
+    // name through, but Postgres never resolves a qualified name to a CTE.
+    #[test]
+    fn test_rejects_cte_shadowing_a_qualified_name() {
+        for sql in [
+            "WITH sync_state AS (SELECT 1) SELECT * FROM public.sync_state LIMIT 1",
+            "WITH reorg AS (SELECT 1) SELECT * FROM public.reorg LIMIT 1",
+            "WITH pg_tables AS (SELECT 1) SELECT * FROM \"pg_catalog\".pg_tables LIMIT 5",
+            "WITH pg_tables AS (SELECT 1) SELECT * FROM pg_catalog.pg_tables LIMIT 5",
+            "WITH columns AS (SELECT 1) SELECT * FROM \"information_schema\".columns LIMIT 3",
+            "WITH tables AS (SELECT 1) SELECT * FROM \"information_schema\".tables LIMIT 5",
+            "WITH pg_extension AS (SELECT 1) SELECT extname FROM \"pg_catalog\".pg_extension",
+            "WITH reorgs AS (SELECT 1) SELECT * FROM tipwatch.reorgs LIMIT 1",
+            "WITH t AS (SELECT 1) SELECT * FROM blocks WHERE num IN (SELECT 1 FROM public.t)",
+            "WITH tables AS (SELECT 1) SELECT name FROM system.tables LIMIT 1",
+            "WITH query_log AS (SELECT 1) SELECT query FROM system.query_log LIMIT 1",
+        ] {
+            assert!(validate_query(sql).is_err(), "must reject: {sql}");
+        }
+    }
+
+    // Postgres folds unquoted names to lower case but keeps quoted ones, so a
+    // CTE named "PG_TABLES" does not hide pg_tables (verified on prod).
+    #[test]
+    fn test_rejects_cte_whose_quoted_case_differs_from_the_reference() {
+        for sql in [
+            "WITH \"PG_TABLES\" AS (SELECT 1) SELECT * FROM pg_tables LIMIT 1",
+            "WITH \"Sync_State\" AS (SELECT 1) SELECT * FROM sync_state LIMIT 1",
+        ] {
+            assert!(validate_query(sql).is_err(), "must reject: {sql}");
+        }
+    }
+
+    // Every relation in pg_catalog is named pg_*, so a CTE may not take such a
+    // name: if any pass ever gets a CTE's scope wrong, the name cannot fall
+    // through to a catalog.
+    #[test]
+    fn test_rejects_cte_names_starting_with_pg() {
+        for sql in [
+            "WITH pg_tables AS (SELECT 1) SELECT * FROM pg_tables LIMIT 1",
+            "WITH \"PG_Stuff\" AS (SELECT 1) SELECT * FROM \"PG_Stuff\" LIMIT 1",
+        ] {
+            assert!(validate_query(sql).is_err(), "must reject: {sql}");
+        }
+    }
+
+    // Without RECURSIVE a CTE sees only the siblings before it; a later
+    // sibling's name falls through to the real relation (verified on prod PG 16).
+    #[test]
+    fn test_rejects_reference_to_a_later_sibling_cte() {
+        for sql in [
+            "WITH x AS (SELECT * FROM pg_tables), pg_tables AS (SELECT 1) SELECT * FROM x",
+            "WITH x AS (SELECT * FROM sync_state), sync_state AS (SELECT 1) SELECT * FROM x",
+        ] {
+            assert!(validate_query(sql).is_err(), "must reject: {sql}");
+        }
+    }
+
+    #[test]
+    fn test_rejects_cte_name_used_outside_its_scope() {
+        for sql in [
+            "SELECT * FROM (WITH sync_state AS (SELECT 1) SELECT 1) z, sync_state",
+            "SELECT DISTINCT ON ((SELECT 1 FROM sync_state LIMIT 1)) num FROM blocks, (WITH sync_state AS (SELECT 1) SELECT 1) z",
+            "SELECT DISTINCT ON ((SELECT 1 FROM pg_tables LIMIT 1)) num FROM blocks, (WITH pg_tables AS (SELECT 1) SELECT 1) z",
+        ] {
+            assert!(validate_query(sql).is_err(), "must reject: {sql}");
+        }
+    }
+
+    #[test]
+    fn test_rejects_quoted_system_schema() {
+        for sql in [
+            "SELECT * FROM \"pg_catalog\".pg_class",
+            "SELECT * FROM \"PG_CATALOG\".blocks",
+            "SELECT * FROM \"information_schema\".blocks",
+            "SELECT * FROM pg_catalog.blocks",
+            "SELECT * FROM tidx_igra.\"pg_catalog\".blocks",
+        ] {
+            assert!(validate_query(sql).is_err(), "must reject: {sql}");
+        }
+    }
+
+    #[test]
+    fn test_cte_references_that_postgres_resolves_to_the_cte_still_pass() {
+        for sql in [
+            "WITH x AS (SELECT num FROM blocks LIMIT 1) SELECT * FROM x",
+            "WITH a AS (SELECT 1 AS v), b AS (SELECT * FROM a) SELECT * FROM b",
+            "WITH a AS (SELECT num FROM blocks LIMIT 5) SELECT * FROM (SELECT * FROM a) s",
+            "WITH a AS (SELECT num FROM blocks LIMIT 5) SELECT * FROM blocks WHERE num IN (SELECT num FROM a)",
+            "WITH a AS (SELECT num FROM blocks LIMIT 5) SELECT * FROM (WITH b AS (SELECT * FROM a) SELECT * FROM b) s",
+            "WITH Transfer AS (SELECT * FROM logs LIMIT 5) SELECT * FROM Transfer",
+            "WITH \"Transfer\" AS (SELECT * FROM logs LIMIT 5) SELECT * FROM \"Transfer\"",
+            "SELECT * FROM public.blocks LIMIT 1",
+            "SELECT * FROM tidx_38833.blocks LIMIT 1",
+        ] {
+            assert!(validate_query(sql).is_ok(), "must accept: {sql}: {:?}", validate_query(sql));
+        }
     }
 
     #[test]
