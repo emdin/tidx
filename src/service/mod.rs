@@ -287,6 +287,7 @@ pub async fn run_public_sql_postgres(
         {
             return Err(QueryTimeout.into());
         }
+        Ok(Err(e)) if hides_existence(&e) => return Err(anyhow!(NOT_READABLE)),
         Ok(Err(e)) => {
             return Err(anyhow!("Query error: {}", sanitize_db_error(&format_pg_error(&e))));
         }
@@ -724,6 +725,25 @@ pub fn format_column_string(row: &tokio_postgres::Row, idx: usize) -> String {
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
         other => other.to_string(),
+    }
+}
+
+/// What a public query sees when it names something that is missing or that it
+/// may not read. The database's own text differs between the two, which would
+/// tell the caller which tables, schemas and databases exist.
+pub const NOT_READABLE: &str = "Query error: not found, or not readable through /query";
+
+/// Permission errors, and missing relations or schemas. 42P01 also covers
+/// "missing FROM-clause entry", which names only the caller's own alias.
+fn hides_existence(err: &tokio_postgres::Error) -> bool {
+    use tokio_postgres::error::SqlState;
+    let Some(db_err) = err.as_db_error() else {
+        return false;
+    };
+    match db_err.code() {
+        c if *c == SqlState::INSUFFICIENT_PRIVILEGE || *c == SqlState::INVALID_SCHEMA_NAME => true,
+        c if *c == SqlState::UNDEFINED_TABLE => !db_err.message().contains("FROM-clause entry"),
+        _ => false,
     }
 }
 
