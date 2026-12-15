@@ -57,6 +57,24 @@ pub fn engine_limit_cap(engine: Option<&str>) -> i64 {
     }
 }
 
+/// The SQL filter refused a query before it reached a database. It prints the
+/// filter's own message; the type is what lets `/query` count a client's
+/// refusals apart from database errors.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct QueryRejected(pub String);
+
+impl QueryRejected {
+    /// Marks an error from the filter as a refusal, keeping its text.
+    pub fn from_filter(e: anyhow::Error) -> anyhow::Error {
+        if e.is::<Self>() {
+            e
+        } else {
+            anyhow::Error::new(Self(e.to_string()))
+        }
+    }
+}
+
 /// Validates that a SQL query is safe to execute, with the Postgres row cap
 /// (`HARD_LIMIT_MAX`) applied to the top-level `LIMIT`.
 pub fn validate_query(sql: &str) -> Result<()> {
@@ -274,6 +292,10 @@ fn reject_hidden_calls(stmt: &Statement) -> Result<()> {
                     }
                     None
                 }
+                Expr::Identifier(ident) if is_session_keyword(ident) => {
+                    let name = ident.value.to_lowercase();
+                    return ControlFlow::Break(format!("Function '{name}' is not allowed"));
+                }
                 Expr::Cast { data_type, .. } => Some(data_type),
                 Expr::TypedString(ts) => Some(&ts.data_type),
                 _ => None,
@@ -302,6 +324,28 @@ fn reject_hidden_calls(stmt: &Statement) -> Result<()> {
         ControlFlow::Break(reason) => Err(anyhow!(reason)),
         ControlFlow::Continue(()) => Ok(()),
     }
+}
+
+/// Keywords PostgreSQL evaluates as a function call when written bare. They
+/// report the session's database, schema, role and login: `SELECT system_user`
+/// answered with the login role and how it authenticates. The parser here
+/// turns some of them into function calls, which the allowlist refuses, and
+/// reads the rest (current_schema, current_role, system_user) as column names.
+const SESSION_KEYWORDS: &[&str] = &[
+    "current_catalog",
+    "current_role",
+    "current_schema",
+    "current_user",
+    "session_user",
+    "system_user",
+    "user",
+];
+
+/// Quoted (`"user"`), the word is an ordinary column name in PostgreSQL; so is
+/// the last part of a qualified name (`t.user`), which is not an `Identifier`.
+fn is_session_keyword(ident: &Ident) -> bool {
+    ident.quote_style.is_none()
+        && SESSION_KEYWORDS.contains(&ident.value.to_lowercase().as_str())
 }
 
 /// PostgreSQL's reg* types (regclass, regprocedure, regtype, regrole, ...) look
@@ -1737,6 +1781,70 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("hex literal") && err.contains("decimal"), "{err}");
+        }
+    }
+
+    // 2026-12-15: a prober read the schema name with `SELECT current_schema`.
+    // PostgreSQL evaluates these bare keywords as function calls, but the
+    // parser here reads current_schema, current_role and system_user as column
+    // names, so the function allowlist never saw them.
+    #[test]
+    fn rejects_bare_session_keywords_in_every_position() {
+        for kw in [
+            "current_schema",
+            "current_role",
+            "system_user",
+            "current_catalog",
+            "current_user",
+            "session_user",
+            "user",
+        ] {
+            for sql in [
+                format!("SELECT {kw}"),
+                format!("SELECT {}", kw.to_uppercase()),
+                format!("SELECT {kw} AS x FROM blocks LIMIT 1"),
+                format!("SELECT num FROM blocks WHERE miner::text = {kw}"),
+                format!("SELECT num FROM blocks ORDER BY {kw}"),
+                format!("SELECT count(*) FROM blocks GROUP BY {kw}"),
+                format!("SELECT length({kw}) FROM blocks"),
+                format!("SELECT {kw}::text"),
+                format!("SELECT ({kw})"),
+                format!("SELECT (SELECT {kw})"),
+                format!("SELECT 1 UNION ALL SELECT length({kw})"),
+                format!("WITH t AS (SELECT {kw} AS v) SELECT v FROM t"),
+                format!("SELECT CASE WHEN {kw} = 'a' THEN 1 ELSE 0 END"),
+                format!("SELECT num FROM blocks b JOIN txs t ON t.block_num = b.num AND {kw} = 'a'"),
+            ] {
+                let err = match validate_query(&sql) {
+                    Ok(()) => panic!("must reject: {sql}"),
+                    Err(e) => e.to_string(),
+                };
+                assert!(err.contains("is not allowed"), "{sql}: {err}");
+            }
+        }
+    }
+
+    // Every keyword gets the wording the function allowlist already used for
+    // current_user, so the answer does not show which check refused it.
+    #[test]
+    fn bare_session_keywords_are_refused_like_any_other_function() {
+        for kw in ["current_schema", "current_role", "system_user", "current_user"] {
+            let err = validate_query(&format!("SELECT {kw}")).unwrap_err().to_string();
+            assert_eq!(err, format!("Function '{kw}' is not allowed"));
+        }
+    }
+
+    // Quoted, or qualified by a table, PostgreSQL reads the same word as a column.
+    #[test]
+    fn quoted_or_qualified_names_spelled_like_session_keywords_stay_columns() {
+        for sql in [
+            r#"SELECT "current_role" FROM blocks"#,
+            r#"SELECT "user", "current_schema", "system_user" FROM blocks"#,
+            "SELECT b.current_schema FROM blocks b",
+            "SELECT num AS current_role_count FROM blocks",
+            "SELECT num FROM blocks WHERE miner::text = 'current_user'",
+        ] {
+            validate_query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
     }
 

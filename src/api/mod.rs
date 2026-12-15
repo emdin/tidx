@@ -76,6 +76,8 @@ pub struct AppState {
     pub kaspa_explorer_base_url: String,
     /// Per-client limit on `/query`; `None` when not configured.
     pub query_limiter: Option<Arc<RateLimiter>>,
+    /// Per-client allowance for `/query` requests the SQL filter refuses.
+    pub rejected_limiter: Option<Arc<RateLimiter>>,
     /// Shared secret the admin endpoints require on top of the IP check.
     pub admin_token: AdminToken,
     /// Per-chain `Indexed`, refreshed at most every `FRESHNESS_TTL`.
@@ -451,6 +453,7 @@ pub fn router_with_options(
     // constructor (tests, embedding) runs /query on the pools it is given.
     let state = AppState {
         query_limiter: query_limiter(http_config),
+        rejected_limiter: rejected_limiter(http_config),
         admin_token: AdminToken::from_config(http_config),
         query_pools: Arc::new(RwLock::new(pools.clone())),
         pools: Arc::new(RwLock::new(pools)),
@@ -484,6 +487,7 @@ pub fn router_shared(
 
     let state = AppState {
         query_limiter: query_limiter(http_config),
+        rejected_limiter: rejected_limiter(http_config),
         admin_token: AdminToken::from_config(http_config),
         pools,
         query_pools,
@@ -499,6 +503,16 @@ pub fn router_shared(
     };
 
     build_router(state)
+}
+
+fn rejected_limiter(http_config: &HttpConfig) -> Option<Arc<RateLimiter>> {
+    (http_config.query_rejected_limit_per_hour > 0).then(|| {
+        Arc::new(RateLimiter::per_hour(
+            http_config.query_rejected_limit_per_hour,
+            http_config.query_rejected_limit_burst,
+            parse_cidrs(&http_config.query_rate_limit_exempt),
+        ))
+    })
 }
 
 fn query_limiter(http_config: &HttpConfig) -> Option<Arc<RateLimiter>> {
@@ -923,11 +937,12 @@ async fn handle_query(
     uri: axum::http::Uri,
     Query(params): Query<QueryParams>,
 ) -> Response {
-    if let Err(limited) = check_query_rate(&state, peer, &headers) {
+    let client = query_client(&state, peer, &headers);
+    if let Err(limited) = check_query_rate(&state, client) {
         return limited.into_response();
     }
     let signatures = extract_signatures(uri.query());
-    dispatch_query(state, params, signatures).await
+    dispatch_query(state, params, signatures, client).await
 }
 
 /// POST variant of `/query`. Long SQL (joins, big `IN (...)` lists) overruns
@@ -943,7 +958,8 @@ async fn handle_query_post(
     uri: axum::http::Uri,
     Json(params): Json<QueryParams>,
 ) -> Response {
-    if let Err(limited) = check_query_rate(&state, peer, &headers) {
+    let client = query_client(&state, peer, &headers);
+    if let Err(limited) = check_query_rate(&state, client) {
         return limited.into_response();
     }
     // Signatures may arrive in the JSON body (`signature`) and/or as `?signature=`
@@ -951,40 +967,69 @@ async fn handle_query_post(
     // was silently dropped and `FROM <EventName>` failed as "table not allowed").
     let mut signatures = extract_signatures(uri.query());
     signatures.extend_from_slice(&params.signature);
-    dispatch_query(state, params, signatures).await
+    dispatch_query(state, params, signatures, client).await
 }
 
-/// Applies the per-client `/query` limit to the effective client (the real
-/// caller behind a trusted proxy). Without a peer address (only in tests that
-/// skip ConnectInfo) there is nothing to key on, so the request passes.
-fn check_query_rate(
+/// The client the `/query` limits are counted against: the real caller behind
+/// a trusted proxy. Without a peer address (only in tests that skip
+/// ConnectInfo) there is nothing to key on, and no limit applies.
+fn query_client(
     state: &AppState,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: &HeaderMap,
-) -> Result<(), ApiError> {
-    let (Some(limiter), Some(Extension(ConnectInfo(peer)))) = (&state.query_limiter, peer) else {
-        return Ok(());
-    };
-    limiter
-        .check(
-            state.client_ip(peer.ip(), headers),
-            std::time::Instant::now(),
-        )
-        .map_err(|retry| ApiError::TooManyRequests(retry.as_secs_f64().ceil().max(1.0) as u64))
+) -> Option<IpAddr> {
+    peer.map(|Extension(ConnectInfo(peer))| state.client_ip(peer.ip(), headers))
 }
 
-async fn dispatch_query(state: AppState, params: QueryParams, signatures: Vec<String>) -> Response {
+/// Applies the per-client `/query` limits before the query is looked at: the
+/// allowance for refused queries first, so a client that has used it up does
+/// not spend its request budget on 429s, then the request rate.
+fn check_query_rate(state: &AppState, client: Option<IpAddr>) -> Result<(), ApiError> {
+    let Some(client) = client else {
+        return Ok(());
+    };
+    let now = std::time::Instant::now();
+    let secs = |retry: std::time::Duration| retry.as_secs_f64().ceil().max(1.0) as u64;
+    if let Some(limiter) = &state.rejected_limiter {
+        limiter
+            .peek(client, now)
+            .map_err(|retry| ApiError::TooManyRejected(secs(retry)))?;
+    }
+    if let Some(limiter) = &state.query_limiter {
+        limiter
+            .check(client, now)
+            .map_err(|retry| ApiError::TooManyRequests(secs(retry)))?;
+    }
+    Ok(())
+}
+
+/// Counts a query the SQL filter refused against the client's allowance.
+/// Database errors and timeouts are not refusals and cost nothing.
+fn note_if_rejected(state: &AppState, client: Option<IpAddr>, e: &anyhow::Error) {
+    if let (Some(limiter), Some(client)) = (&state.rejected_limiter, client) {
+        if e.is::<crate::query::QueryRejected>() {
+            limiter.charge(client, std::time::Instant::now());
+        }
+    }
+}
+
+async fn dispatch_query(
+    state: AppState,
+    params: QueryParams,
+    signatures: Vec<String>,
+    client: Option<IpAddr>,
+) -> Response {
     if params.live {
         if params.engine.as_deref() == Some("clickhouse") {
             return ApiError::BadRequest(
                 "engine=clickhouse is not supported with live=true (use PostgreSQL for real-time streaming)".to_string()
             ).into_response();
         }
-        handle_query_live(state, params, signatures)
+        handle_query_live(state, params, signatures, client)
             .await
             .into_response()
     } else {
-        handle_query_once(state, params, signatures).await
+        handle_query_once(state, params, signatures, client).await
     }
 }
 
@@ -992,6 +1037,7 @@ async fn handle_query_once(
     state: AppState,
     params: QueryParams,
     signatures: Vec<String>,
+    client: Option<IpAddr>,
 ) -> Response {
     let Some(pool) = state.get_query_pool(Some(params.chain_id)).await else {
         return ApiError::BadRequest(format!("Unknown chain_id: {}", params.chain_id))
@@ -1058,6 +1104,7 @@ async fn handle_query_once(
         })
         .into_response(),
         Err(e) => {
+            note_if_rejected(&state, client, &e);
             let timeout_ms = if use_clickhouse {
                 clickhouse_timeout_ms
             } else {
@@ -1122,6 +1169,7 @@ async fn handle_query_live(
     state: AppState,
     params: QueryParams,
     signatures: Vec<String>,
+    client: Option<IpAddr>,
 ) -> Sse<KeepAliveStream<SseStream>> {
     let pool = match state.get_query_pool(Some(params.chain_id)).await {
         Some(p) => p,
@@ -1163,6 +1211,7 @@ async fn handle_query_live(
                     .unwrap());
             }
             Err(e) => {
+                note_if_rejected(&state, client, &e);
                 yield Ok(SseEvent::default()
                     .event("error")
                     .json_data(serde_json::json!({ "ok": false, "error": e.to_string() }))
@@ -1345,6 +1394,9 @@ pub enum ApiError {
     NotFound(String),
     /// Seconds until the client may retry.
     TooManyRequests(u64),
+    /// The client used up its allowance of refused queries; seconds until it
+    /// may retry.
+    TooManyRejected(u64),
 }
 
 impl std::fmt::Display for ApiError {
@@ -1359,6 +1411,10 @@ impl std::fmt::Display for ApiError {
             ApiError::TooManyRequests(retry_after) => {
                 write!(f, "Rate limit exceeded; retry in {retry_after}s")
             }
+            ApiError::TooManyRejected(retry_after) => write!(
+                f,
+                "Too many queries from this address were refused by the SQL filter; retry in {retry_after}s"
+            ),
         }
     }
 }
@@ -1372,7 +1428,7 @@ impl IntoResponse for ApiError {
             ApiError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
             ApiError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
-            ApiError::TooManyRequests(retry_after) => {
+            ApiError::TooManyRequests(retry_after) | ApiError::TooManyRejected(retry_after) => {
                 let body = serde_json::json!({
                     "ok": false,
                     "error": self.to_string()
@@ -1413,6 +1469,7 @@ mod tests {
             kaspa_explorer_base_url: "https://kaspa.stream".to_string(),
             freshness: Freshness::default(),
             query_limiter: None,
+            rejected_limiter: None,
             admin_token: AdminToken::NotRequired,
         }
     }
