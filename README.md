@@ -222,7 +222,9 @@ The script is idempotent: it also strips extra attributes and role memberships f
 ├── admin_token_env         string    (optional)     Env var with a shared secret; admin ops then also need `Authorization: Bearer <secret>` (unset/empty var = all admin ops denied). The explorer UI does not send it, so its admin panel is hidden while this is set; use the API or CLI
 ├── query_rate_limit_per_minute u32   = 0            Per-client /query limit (0 = off); client = real caller behind a trusted proxy. Internal callers in `trusted_cidrs` are limited too unless exempted
 ├── query_rate_limit_burst  u32       = 0            Requests allowed at once before the rate applies (0 = per_minute)
-└── query_rate_limit_exempt string[]  = []           Client CIDRs (or bare IPs) never rate-limited
+├── query_rate_limit_exempt string[]  = []           Client CIDRs (or bare IPs) never rate-limited, by either /query limit
+├── query_rejected_limit_per_hour u32 = 0            Per-client allowance for /query requests the SQL filter refuses (0 = off). Once used up, every /query from that client gets 429 until it refills. Queries that pass the filter never count
+└── query_rejected_limit_burst u32    = 0            Refusals allowed at once before the hourly rate applies (0 = per_hour)
 
 [prometheus]                                       Prometheus metrics server
 ├── enabled                 bool      = true         Enable metrics endpoint

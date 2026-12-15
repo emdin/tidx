@@ -57,6 +57,20 @@ pub struct HttpConfig {
     #[serde(default)]
     pub query_rate_limit_exempt: Vec<String>,
 
+    /// Per-client allowance for `/query` requests the SQL filter refuses, in
+    /// refusals per hour (0 = no limit). A client that has used it up gets 429
+    /// on every `/query` until one refusal's worth has refilled, so working
+    /// out what the filter lets through by trial and error is slow and shows
+    /// up as 429s. Queries that pass the filter never count, whatever the
+    /// database then says. Shares `query_rate_limit_exempt`.
+    #[serde(default)]
+    pub query_rejected_limit_per_hour: u32,
+
+    /// Refusals a client may collect at once before the hourly rate applies
+    /// (0 = same as `query_rejected_limit_per_hour`).
+    #[serde(default)]
+    pub query_rejected_limit_burst: u32,
+
     /// Name of an env var holding a shared secret. When set, admin endpoints
     /// (POST/DELETE /views, explorer verify/label/refresh) also require
     /// `Authorization: Bearer <secret>` on top of the trusted-IP check. If the
@@ -76,6 +90,8 @@ impl Default for HttpConfig {
             query_rate_limit_per_minute: 0,
             query_rate_limit_burst: 0,
             query_rate_limit_exempt: Vec::new(),
+            query_rejected_limit_per_hour: 0,
+            query_rejected_limit_burst: 0,
             admin_token_env: None,
         }
     }

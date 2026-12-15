@@ -133,7 +133,17 @@ impl ClickHouseEngine {
     ///
     /// Returns the SQL and the row limit the server imposed, if any: then one
     /// extra row is requested so a cut result can be told from one that fit.
+    /// Every error is a [`QueryRejected`](crate::query::QueryRejected).
     pub fn prepare_public_sql(
+        sql: &str,
+        signatures: &[&str],
+        limit: i64,
+    ) -> Result<(String, Option<i64>)> {
+        Self::filter_public_sql(sql, signatures, limit)
+            .map_err(crate::query::QueryRejected::from_filter)
+    }
+
+    fn filter_public_sql(
         sql: &str,
         signatures: &[&str],
         limit: i64,

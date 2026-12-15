@@ -204,7 +204,12 @@ pub async fn begin_public_query(
 /// Everything the public `/query` path does to untrusted SQL before it reaches
 /// Postgres, apart from the row limit: the lexing guard, `?signature=` CTE
 /// wrapping, then the allowlist. Mirrors `ClickHouseEngine::prepare_public_sql`.
+/// Every error is a [`QueryRejected`](crate::query::QueryRejected).
 pub fn prepare_public_sql_postgres(sql: &str, signatures: &[&str]) -> Result<String> {
+    filter_public_sql_postgres(sql, signatures).map_err(crate::query::QueryRejected::from_filter)
+}
+
+fn filter_public_sql_postgres(sql: &str, signatures: &[&str]) -> Result<String> {
     crate::query::reject_ambiguous_lexing(sql, crate::query::SqlEngine::Postgres)?;
 
     // Generate CTE SQL if signatures are provided
@@ -339,7 +344,7 @@ pub async fn execute_query_postgres(
     // Only replace hex values (40+ chars), not short '0x' prefixes used in concat()
     let sql = crate::query::convert_hex_literals_postgres(&sql);
     // Again on what actually runs: the steps above rewrite and re-render it.
-    crate::query::reject_nonplain_strings(&sql)?;
+    crate::query::reject_nonplain_strings(&sql).map_err(crate::query::QueryRejected::from_filter)?;
 
     let start = Instant::now();
     let (rows, columns) = run_public_sql_postgres(pool, &sql, options.timeout_ms).await?;
