@@ -8,7 +8,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 pub const ALLOWED_TABLES: &[&str] = &[
     "blocks",
@@ -233,6 +233,30 @@ pub fn reject_nonplain_strings(sql: &str) -> Result<()> {
     Ok(())
 }
 
+/// Check the exact text the server is about to run, after its own rewrites (row
+/// limit, hex literals). They re-render the SQL, and the renderer writes some
+/// parsed text back out verbatim (2026-12-16: type modifiers), so that text is
+/// checked as SQL in its own right: no comment (the renderer never writes one,
+/// and Postgres ends a `--` comment at a carriage return where sqlparser does
+/// not), the lexing guard, then the whole filter, allowing the one row over
+/// `cap` the server asks for.
+pub fn recheck_rewritten_sql(sql: &str, engine: SqlEngine, cap: i64) -> Result<()> {
+    let tokens = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize()
+        .map_err(|e| anyhow!("SQL could not be tokenized: {e}"))?;
+    let comment = |t: &Token| {
+        matches!(
+            t,
+            Token::Whitespace(Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_))
+        )
+    };
+    if tokens.iter().any(comment) {
+        return Err(anyhow!("The query could not be checked after rewriting"));
+    }
+    reject_ambiguous_lexing(sql, engine)?;
+    validate_query_with_cap(sql, cap + 1)
+}
+
 /// Second pass over the whole statement that does not depend on the match arms
 /// in `validate_expr`: every function call anywhere must be allowlisted and no
 /// table function may appear. A missed arm (2026-11-06: the left side of
@@ -298,11 +322,20 @@ fn reject_hidden_calls(stmt: &Statement) -> Result<()> {
                 }
                 Expr::Cast { data_type, .. } => Some(data_type),
                 Expr::TypedString(ts) => Some(&ts.data_type),
+                Expr::Convert { data_type: Some(data_type), .. } => Some(data_type),
                 _ => None,
             };
-            if cast_to.is_some_and(is_catalog_lookup_type) {
+            let Some(data_type) = cast_to else {
+                return ControlFlow::Continue(());
+            };
+            if any_type(data_type, &is_catalog_lookup_type) {
                 return ControlFlow::Break(
                     "Casts to reg* catalog types are not allowed".to_string(),
+                );
+            }
+            if any_type(data_type, &has_text_modifier) {
+                return ControlFlow::Break(
+                    "Type modifiers must be numbers or plain type names".to_string(),
                 );
             }
             ControlFlow::Continue(())
@@ -352,8 +385,8 @@ fn is_session_keyword(ident: &Ident) -> bool {
 /// a name up in the system catalogs while casting, so `'pg_authid'::regclass`
 /// tells a caller whether any relation exists, whatever the table allowlist
 /// says. No other built-in PostgreSQL or ClickHouse type name starts with "reg".
-/// Only type names are checked (through arrays and wrappers), not field names
-/// or literal arguments such as time zones and enum labels.
+/// Array types count too: Postgres names the array of `regclass` `_regclass`,
+/// and casting to it looks up each element (2026-12-16).
 fn is_catalog_lookup_type(data_type: &DataType) -> bool {
     match data_type {
         DataType::Regclass => true,
@@ -361,21 +394,51 @@ fn is_catalog_lookup_type(data_type: &DataType) -> bool {
             .0
             .last()
             .and_then(|part| part.as_ident())
-            .is_some_and(|ident| ident.value.to_ascii_lowercase().starts_with("reg")),
-        DataType::Array(
-            ArrayElemTypeDef::AngleBracket(inner)
-            | ArrayElemTypeDef::SquareBracket(inner, _)
-            | ArrayElemTypeDef::Parenthesis(inner),
-        )
-        | DataType::Nullable(inner)
-        | DataType::LowCardinality(inner) => is_catalog_lookup_type(inner),
-        DataType::Map(key, value) => is_catalog_lookup_type(key) || is_catalog_lookup_type(value),
-        DataType::Tuple(fields) | DataType::Struct(fields, _) => {
-            fields.iter().any(|f| is_catalog_lookup_type(&f.field_type))
-        }
-        DataType::Nested(columns) => columns.iter().any(|c| is_catalog_lookup_type(&c.data_type)),
+            .is_some_and(|ident| {
+                ident.value.to_ascii_lowercase().trim_start_matches('_').starts_with("reg")
+            }),
         _ => false,
     }
+}
+
+/// sqlparser keeps a modifier given as a string or a quoted name as the raw
+/// text and writes it back out unquoted, so `1::foo('<sql>')` became SQL when
+/// the server re-rendered the query (2026-12-16). Modifiers that mean anything
+/// (`numeric(10, 2)`, ClickHouse `Nullable(String)`) are numbers or names.
+fn has_text_modifier(data_type: &DataType) -> bool {
+    let plain = |m: &String| {
+        let mut chars = m.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_digit() => m.chars().all(|c| c.is_ascii_digit()),
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }
+            _ => false,
+        }
+    };
+    matches!(data_type, DataType::Custom(_, modifiers) if !modifiers.iter().all(plain))
+}
+
+/// Whether `pred` holds for `data_type` or any type nested in it (through
+/// arrays and wrappers), not field names or literal arguments such as time
+/// zones and enum labels.
+fn any_type(data_type: &DataType, pred: &dyn Fn(&DataType) -> bool) -> bool {
+    pred(data_type)
+        || match data_type {
+            DataType::Array(
+                ArrayElemTypeDef::AngleBracket(inner)
+                | ArrayElemTypeDef::SquareBracket(inner, _)
+                | ArrayElemTypeDef::Parenthesis(inner),
+            )
+            | DataType::Nullable(inner)
+            | DataType::LowCardinality(inner) => any_type(inner, pred),
+            DataType::Map(key, value) => any_type(key, pred) || any_type(value, pred),
+            DataType::Tuple(fields) | DataType::Struct(fields, _) => {
+                fields.iter().any(|f| any_type(&f.field_type, pred))
+            }
+            DataType::Nested(columns) => columns.iter().any(|c| any_type(&c.data_type, pred)),
+            _ => false,
+        }
 }
 
 fn extract_cte_names(query: &Query) -> HashSet<String> {

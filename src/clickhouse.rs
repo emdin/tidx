@@ -14,7 +14,7 @@ use tracing::{error, warn};
 use crate::config::ClickHouseConfig;
 use crate::query::{
     enforce_limit_probe, extract_raw_column_predicates, normalize_hex_literals_clickhouse,
-    reject_ambiguous_lexing, reject_nonplain_strings, validate_query_with_cap, EventSignature, SqlEngine,
+    recheck_rewritten_sql, reject_ambiguous_lexing, validate_query_with_cap, EventSignature, SqlEngine,
     HARD_LIMIT_CLICKHOUSE,
 };
 
@@ -124,7 +124,8 @@ impl ClickHouseEngine {
     /// Everything the PUBLIC `/query` path must do to untrusted SQL before it
     /// touches ClickHouse, as a pure function so it is unit-testable without a
     /// live server: CTE-wrap, run the same allowlist validator Postgres uses,
-    /// and enforce the row cap. Mirrors `service::execute_query_postgres`.
+    /// enforce the row cap, fold hex literals, then check the text that will run
+    /// (`recheck_rewritten_sql`). Mirrors `service::finalize_public_sql_postgres`.
     ///
     /// This exists because the ClickHouse path previously ran NO validation —
     /// `engine=clickhouse` could read `system.tables`, and the server runs as
@@ -152,8 +153,8 @@ impl ClickHouseEngine {
         let sql = Self::wrap_signatures(sql, signatures)?;
         validate_query_with_cap(&sql, HARD_LIMIT_CLICKHOUSE)?;
         let (sql, imposed) = enforce_limit_probe(&sql, limit, HARD_LIMIT_CLICKHOUSE);
-        // Again on what actually runs: the limit probe re-renders the SQL.
-        reject_nonplain_strings(&sql)?;
+        let sql = normalize_hex_literals_clickhouse(&sql);
+        recheck_rewritten_sql(&sql, SqlEngine::ClickHouse, HARD_LIMIT_CLICKHOUSE)?;
         Ok((sql, imposed))
     }
 
@@ -191,12 +192,18 @@ impl ClickHouseEngine {
 
     /// Execute already-prepared SQL, failing over across instances on
     /// connection errors. ClickHouse query errors (syntax, missing table) are
-    /// returned immediately. Hex-literal case folding lives here because it is
-    /// an execution concern for every CH statement: columns are lowercase
+    /// returned immediately. Hex-literal case folding (here for trusted SQL, in
+    /// `prepare_public_sql` for public SQL) matters for every CH statement: columns are lowercase
     /// 0x-strings compared case-sensitively, so a checksummed literal would
     /// silently match nothing. It is a no-op on DDL.
     async fn run(&self, sql: &str, access: Access) -> Result<QueryResult> {
-        let sql = normalize_hex_literals_clickhouse(sql);
+        // Public SQL arrives final from `prepare_public_sql`, which folds it and
+        // checks the folded text; rewriting it again here would run text that
+        // check never saw.
+        let sql = match access {
+            Access::Public { .. } => sql.to_string(),
+            Access::Trusted => normalize_hex_literals_clickhouse(sql),
+        };
 
         let start = std::time::Instant::now();
         let n = self.instances.len();

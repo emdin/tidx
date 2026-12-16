@@ -8,7 +8,8 @@ pub use parser::{
 };
 pub use router::QueryEngine;
 pub use validator::{
-    engine_limit_cap, reject_ambiguous_lexing, reject_nonplain_strings, validate_query,
+    engine_limit_cap, recheck_rewritten_sql, reject_ambiguous_lexing, reject_nonplain_strings,
+    validate_query,
     validate_query_with_cap, QueryRejected, SqlEngine,
     ALLOWED_FUNCTIONS, ALLOWED_TABLES, HARD_LIMIT_CLICKHOUSE, HARD_LIMIT_MAX,
 };

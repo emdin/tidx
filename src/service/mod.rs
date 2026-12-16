@@ -247,6 +247,25 @@ fn filter_public_sql_postgres(sql: &str, signatures: &[&str]) -> Result<String> 
     Ok(sql)
 }
 
+/// The exact text public `/query` sends Postgres for `sql`, and the row limit
+/// the server imposed, if it did. After the filter come the server's own
+/// rewrites: the row limit (one row over, so a cut result can be told from one
+/// that fit) and `'0x…'` → `'\x…'` bytea literals; then that text is checked
+/// again (`recheck_rewritten_sql`). Every error is a
+/// [`QueryRejected`](crate::query::QueryRejected).
+pub fn finalize_public_sql_postgres(
+    sql: &str,
+    signatures: &[&str],
+    limit: i64,
+) -> Result<(String, Option<i64>)> {
+    let sql = prepare_public_sql_postgres(sql, signatures)?;
+    let (sql, imposed) = crate::query::enforce_limit_probe(&sql, limit, HARD_LIMIT_MAX);
+    let sql = crate::query::convert_hex_literals_postgres(&sql);
+    crate::query::recheck_rewritten_sql(&sql, crate::query::SqlEngine::Postgres, HARD_LIMIT_MAX)
+        .map_err(crate::query::QueryRejected::from_filter)?;
+    Ok((sql, imposed))
+}
+
 /// No connection for a public query became free within its time limit.
 #[derive(Debug, thiserror::Error)]
 #[error("All public query connections are busy; retry shortly")]
@@ -333,18 +352,7 @@ pub async fn execute_query_postgres(
     signatures: &[&str],
     options: &QueryOptions,
 ) -> Result<QueryResult> {
-    let sql = prepare_public_sql_postgres(sql, signatures)?;
-
-    // Append a LIMIT when absent and clamp any explicit LIMIT to the cap. When
-    // the server imposes it, one extra row is fetched to tell a cut result from
-    // one that fit.
-    let (sql, imposed) = crate::query::enforce_limit_probe(&sql, options.limit, HARD_LIMIT_MAX);
-
-    // Convert '0x...' hex literals to '\x...' bytea literals for PostgreSQL
-    // Only replace hex values (40+ chars), not short '0x' prefixes used in concat()
-    let sql = crate::query::convert_hex_literals_postgres(&sql);
-    // Again on what actually runs: the steps above rewrite and re-render it.
-    crate::query::reject_nonplain_strings(&sql).map_err(crate::query::QueryRejected::from_filter)?;
+    let (sql, imposed) = finalize_public_sql_postgres(sql, signatures, options.limit)?;
 
     let start = Instant::now();
     let (rows, columns) = run_public_sql_postgres(pool, &sql, options.timeout_ms).await?;
