@@ -459,11 +459,13 @@ counts requests by caller: key name, `anonymous`, `invalid_key` or `no_key`.
 A live stream (`live=true`) checks its key again before each update, so
 revoking the key or requiring one also ends streams that are already open.
 
-The built-in explorer (`/explore`) calls `/query` from the browser, which
-can't keep a key secret, so `required = true` breaks its pages. To move
-clients over without breaking them: start with `required = false`, give each
-client its key, make sure nothing still needs keyless access (the explorer
-included), wait until `anonymous` stops growing, then set `required = true`.
+The built-in explorer (`/explore`) does not use `/query`: it reads through
+fixed, named queries at `/explore/api/q/<name>`, which take typed values
+(`block`, `tx`, `address`, `page`), need no key, and share `/query`'s rate
+limit, database role and row and time limits. So `required = true` leaves the
+explorer working. To move clients over without breaking them: start with
+`required = false`, give each client its key, wait until `anonymous` stops
+growing, then set `required = true`.
 
 ### Views API
 

@@ -342,30 +342,7 @@ async function renderRoute(_options = {}) {
 async function renderHomePage() {
   setDocumentTitle("Explore - Igra");
 
-  const recentTxs = await runQuery(`
-    SELECT
-      txs.block_num,
-      txs.idx,
-      encode(txs.hash, 'hex') AS hash,
-      CASE
-        WHEN octet_length(txs.input) >= 4 THEN encode(substring(txs.input FROM 1 FOR 4), 'hex')
-        ELSE NULL
-      END AS selector,
-      encode(txs.input, 'hex') AS input_data,
-      encode(txs."from", 'hex') AS from_addr,
-      encode(txs."to", 'hex') AS to_addr,
-      txs.value,
-      txs.gas_used,
-      receipts.status,
-      COALESCE(blocks.real_timestamp, txs.block_timestamp) AS display_timestamp,
-      txs.block_timestamp AS evm_timestamp,
-      blocks.timestamp_drift_secs
-    FROM txs
-    LEFT JOIN receipts ON receipts.tx_hash = txs.hash
-    LEFT JOIN blocks ON blocks.num = txs.block_num
-    ORDER BY txs.block_num DESC, txs.idx DESC
-    LIMIT 8
-  `);
+  const recentTxs = await runNamed("home_recent_txs");
 
   const recent = recentTxs[0] || {};
   const accountHref = recent.from_addr ? `/explore/address/0x${recent.from_addr}` : "/explore/blocks";
@@ -436,22 +413,7 @@ async function renderHomePage() {
 async function renderBlocksPage(page) {
   setDocumentTitle("Blocks · Igra Explorer");
 
-  const offset = (page - 1) * PAGE_SIZE;
-  const blocks = await runQuery(`
-    SELECT
-      b.num,
-      encode(b.hash, 'hex') AS hash,
-      COALESCE(b.real_timestamp, b.timestamp) AS display_timestamp,
-      b.timestamp AS evm_timestamp,
-      b.timestamp_drift_secs,
-      b.gas_used,
-      b.gas_limit,
-      (SELECT COUNT(*) FROM txs t WHERE t.block_num = b.num) AS tx_count
-    FROM blocks b
-    ORDER BY b.num DESC
-    LIMIT ${PAGE_SIZE}
-    OFFSET ${offset}
-  `);
+  const blocks = await runNamed("blocks_page", { page });
 
   const latest = state.status?.synced_num ?? state.status?.tip_num ?? 0;
   const chainLabel = formatChainId(state.chainId);
@@ -492,32 +454,7 @@ async function renderBlocksPage(page) {
 async function renderTransactionsPage(page) {
   setDocumentTitle("Transactions · Igra Explorer");
 
-  const offset = (page - 1) * PAGE_SIZE;
-  const txs = await runQuery(`
-    SELECT
-      txs.block_num,
-      txs.idx,
-      encode(txs.hash, 'hex') AS hash,
-      CASE
-        WHEN octet_length(txs.input) >= 4 THEN encode(substring(txs.input FROM 1 FOR 4), 'hex')
-        ELSE NULL
-      END AS selector,
-      encode(txs.input, 'hex') AS input_data,
-      encode(txs."from", 'hex') AS from_addr,
-      encode(txs."to", 'hex') AS to_addr,
-      txs.value,
-      txs.gas_used,
-      receipts.status,
-      COALESCE(blocks.real_timestamp, txs.block_timestamp) AS display_timestamp,
-      txs.block_timestamp AS evm_timestamp,
-      blocks.timestamp_drift_secs
-    FROM txs
-    LEFT JOIN receipts ON receipts.tx_hash = txs.hash
-    LEFT JOIN blocks ON blocks.num = txs.block_num
-    ORDER BY txs.block_num DESC, txs.idx DESC
-    LIMIT ${PAGE_SIZE}
-    OFFSET ${offset}
-  `);
+  const txs = await runNamed("txs_page", { page });
 
   const latest = state.status?.synced_num ?? state.status?.tip_num ?? 0;
   const chainLabel = formatChainId(state.chainId);
@@ -605,77 +542,16 @@ async function renderSearchResultsPage(rawQuery) {
 
 async function renderBlockPage(blockId, page) {
   const blockNum = Number(blockId);
-  if (!Number.isFinite(blockNum)) {
+  if (!Number.isSafeInteger(blockNum) || blockNum < 0) {
     renderNotFound("Invalid block number.");
     return;
   }
 
-  const offset = (page - 1) * PAGE_SIZE;
   const [blocks, txs, withdrawals, counts] = await Promise.all([
-    runQuery(`
-      SELECT
-        num,
-        encode(hash, 'hex') AS hash,
-        encode(parent_hash, 'hex') AS parent_hash,
-        COALESCE(real_timestamp, timestamp) AS display_timestamp,
-        timestamp AS evm_timestamp,
-        real_timestamp,
-        real_timestamp_ms,
-        timestamp_drift_secs,
-        l1_block_count,
-        l1_last_daa_score,
-        encode(parent_beacon_block_root, 'hex') AS parent_beacon_block_root,
-        gas_used,
-        gas_limit,
-        encode(miner, 'hex') AS miner
-      FROM blocks
-      WHERE num = ${blockNum}
-      LIMIT 1
-    `),
-    runQuery(`
-      SELECT
-        txs.block_num,
-        COALESCE(blocks.real_timestamp, txs.block_timestamp) AS display_timestamp,
-        txs.block_timestamp AS evm_timestamp,
-        txs.idx,
-        encode(txs.hash, 'hex') AS hash,
-        encode(txs."from", 'hex') AS from_addr,
-        encode(txs."to", 'hex') AS to_addr,
-        txs.gas_used,
-        txs.value,
-        receipts.status
-      FROM txs
-      LEFT JOIN receipts ON receipts.tx_hash = txs.hash
-      LEFT JOIN blocks ON blocks.num = txs.block_num
-      WHERE txs.block_num = ${blockNum}
-      ORDER BY txs.idx ASC
-      LIMIT ${PAGE_SIZE}
-      OFFSET ${offset}
-    `),
-    runQuery(`
-      SELECT
-        block_num,
-        block_timestamp,
-        idx,
-        withdrawal_index,
-        encode(index_le, 'hex') AS index_le,
-        validator_index,
-        encode(address, 'hex') AS address,
-        amount_gwei,
-        amount_sompi
-      FROM l2_withdrawals
-      WHERE block_num = ${blockNum}
-      ORDER BY idx ASC
-      LIMIT 250
-    `),
-    runQuery(`
-      SELECT
-        (SELECT COUNT(*) FROM txs WHERE block_num = ${blockNum}) AS tx_count,
-        (SELECT COUNT(*) FROM logs WHERE block_num = ${blockNum}) AS log_count,
-        (SELECT COUNT(*) FROM receipts WHERE block_num = ${blockNum}) AS receipt_count,
-        (SELECT COUNT(*) FROM l2_withdrawals WHERE block_num = ${blockNum}) AS withdrawal_count,
-        (SELECT COALESCE(SUM(amount_sompi), 0) FROM l2_withdrawals WHERE block_num = ${blockNum}) AS withdrawal_amount_sompi
-    `),
+    runNamed("block", { block: blockNum }),
+    runNamed("block_txs", { block: blockNum, page }),
+    runNamed("block_withdrawals", { block: blockNum }),
+    runNamed("block_counts", { block: blockNum }),
   ]);
 
   const block = blocks[0];
@@ -768,57 +644,9 @@ async function renderReceiptPage(hash) {
 
   const body = hexBody(hash);
   const [txRows, logRows, provenanceRows, decodePayload] = await Promise.all([
-    runQuery(`
-      SELECT
-        txs.block_num,
-        COALESCE(blocks.real_timestamp, txs.block_timestamp) AS display_timestamp,
-        txs.block_timestamp AS evm_timestamp,
-        txs.idx,
-        encode(txs.hash, 'hex') AS hash,
-        CASE
-          WHEN octet_length(txs.input) >= 4 THEN encode(substring(txs.input FROM 1 FOR 4), 'hex')
-          ELSE NULL
-        END AS selector,
-        encode(txs.input, 'hex') AS input_data,
-        encode(txs."from", 'hex') AS from_addr,
-        encode(txs."to", 'hex') AS to_addr,
-        txs.value,
-        txs.gas_limit,
-        txs.gas_used,
-        txs.nonce,
-        txs.type,
-        receipts.status,
-        receipts.effective_gas_price,
-        receipts.cumulative_gas_used,
-        encode(receipts.contract_address, 'hex') AS contract_address
-      FROM txs
-      LEFT JOIN receipts ON receipts.tx_hash = txs.hash
-      LEFT JOIN blocks ON blocks.num = txs.block_num
-      WHERE txs.hash = decode('${body}', 'hex')
-      LIMIT 1
-    `),
-    runQuery(`
-      SELECT
-        log_idx,
-        encode(address, 'hex') AS address,
-        encode(topic0, 'hex') AS topic0,
-        encode(topic1, 'hex') AS topic1,
-        encode(topic2, 'hex') AS topic2,
-        encode(topic3, 'hex') AS topic3,
-        octet_length(data) AS data_length
-      FROM logs
-      WHERE tx_hash = decode('${body}', 'hex')
-      ORDER BY log_idx ASC
-      LIMIT 250
-    `),
-    runQuery(`
-      SELECT
-        encode(kaspa_txid, 'hex') AS kaspa_txid,
-        created_at
-      FROM kaspa_l2_submissions
-      WHERE l2_tx_hash = decode('${body}', 'hex')
-      LIMIT 1
-    `),
+    runNamed("tx", { tx: body }),
+    runNamed("tx_logs", { tx: body }),
+    runNamed("tx_kaspa_submission", { tx: body }),
     tryFetchExplorerJson(
       `/explore/api/receipt/${hash}/decode?chainId=${encodeURIComponent(state.chainId)}`,
     ),
@@ -922,38 +750,7 @@ async function renderAddressPage(address, requestedTab, page) {
   const padded = paddedAddressTopic(address);
 
   const [summaryRows, inspect] = await Promise.all([
-    runQuery(`
-      SELECT
-        (SELECT COUNT(*) FROM txs WHERE "from" = decode('${body}', 'hex') OR "to" = decode('${body}', 'hex')) AS tx_count,
-        (SELECT COUNT(*) FROM txs WHERE "from" = decode('${body}', 'hex')) AS sent_count,
-        (SELECT COUNT(*) FROM txs WHERE "to" = decode('${body}', 'hex')) AS received_count,
-        (SELECT COUNT(*) FROM logs WHERE address = decode('${body}', 'hex') OR topic1 = decode('${padded}', 'hex') OR topic2 = decode('${padded}', 'hex') OR topic3 = decode('${padded}', 'hex')) AS related_logs,
-        (SELECT MIN(block_num) FROM (
-          SELECT block_num FROM txs WHERE "from" = decode('${body}', 'hex') OR "to" = decode('${body}', 'hex')
-          UNION ALL
-          SELECT block_num FROM receipts WHERE contract_address = decode('${body}', 'hex')
-          UNION ALL
-          SELECT block_num FROM logs WHERE address = decode('${body}', 'hex')
-        ) AS seen) AS first_seen_block,
-        (SELECT MAX(block_num) FROM (
-          SELECT block_num FROM txs WHERE "from" = decode('${body}', 'hex') OR "to" = decode('${body}', 'hex')
-          UNION ALL
-          SELECT block_num FROM receipts WHERE contract_address = decode('${body}', 'hex')
-          UNION ALL
-          SELECT block_num FROM logs WHERE address = decode('${body}', 'hex')
-        ) AS seen) AS last_seen_block,
-        EXISTS(SELECT 1 FROM receipts WHERE contract_address = decode('${body}', 'hex')) AS was_created,
-        (SELECT MIN(block_num) FROM receipts WHERE contract_address = decode('${body}', 'hex')) AS created_block,
-        (SELECT COUNT(*) FROM logs WHERE address = decode('${body}', 'hex')) AS emitted_logs,
-        (SELECT COUNT(*) FROM logs WHERE address = decode('${body}', 'hex') AND topic0 = decode('${hexBody(TOPICS.transfer)}', 'hex')) AS transfer_logs,
-        (SELECT COUNT(*) FROM logs WHERE address = decode('${body}', 'hex') AND topic0 = decode('${hexBody(TOPICS.approval)}', 'hex')) AS approval_logs,
-        (SELECT COUNT(*) FROM kaspa_entries WHERE recipient = decode('${body}', 'hex')) AS kaspa_entry_count,
-        (SELECT COALESCE(SUM(amount_sompi), 0) FROM kaspa_entries WHERE recipient = decode('${body}', 'hex')) AS kaspa_entry_amount_sompi,
-        (SELECT COUNT(*) FROM kaspa_pending_entries WHERE recipient = decode('${body}', 'hex')) AS kaspa_pending_entry_count,
-        (SELECT COALESCE(SUM(amount_sompi), 0) FROM kaspa_pending_entries WHERE recipient = decode('${body}', 'hex')) AS kaspa_pending_entry_amount_sompi,
-        (SELECT COUNT(*) FROM l2_withdrawals WHERE address = decode('${body}', 'hex')) AS l2_withdrawal_count,
-        (SELECT COALESCE(SUM(amount_sompi), 0) FROM l2_withdrawals WHERE address = decode('${body}', 'hex')) AS l2_withdrawal_amount_sompi
-    `),
+    runNamed("address_summary", { address: body }),
     tryFetchExplorerJson(`/explore/api/address/${address}/inspect?chainId=${encodeURIComponent(state.chainId)}`),
   ]);
 
@@ -974,27 +771,7 @@ async function renderAddressPage(address, requestedTab, page) {
   let contractVerification = null;
 
   if (tab === "transactions") {
-    const offset = (page - 1) * PAGE_SIZE;
-    const txRows = await runQuery(`
-      SELECT
-        txs.block_num,
-        COALESCE(blocks.real_timestamp, txs.block_timestamp) AS display_timestamp,
-        txs.block_timestamp AS evm_timestamp,
-        txs.idx,
-        encode(txs.hash, 'hex') AS hash,
-        encode(txs."from", 'hex') AS from_addr,
-        encode(txs."to", 'hex') AS to_addr,
-        txs.value,
-        txs.gas_used,
-        receipts.status
-      FROM txs
-      LEFT JOIN receipts ON receipts.tx_hash = txs.hash
-      LEFT JOIN blocks ON blocks.num = txs.block_num
-      WHERE txs."from" = decode('${body}', 'hex') OR txs."to" = decode('${body}', 'hex')
-      ORDER BY txs.block_num DESC, txs.idx DESC
-      LIMIT ${PAGE_SIZE}
-      OFFSET ${offset}
-    `);
+    const txRows = await runNamed("address_txs", { address: body, page });
 
     panelTitle = "Transactions";
     panelSubtitle = `${formatNumber(summary.tx_count || 0)} transaction(s) indexed for this address`;
@@ -1009,148 +786,14 @@ async function renderAddressPage(address, requestedTab, page) {
     panelBody = renderPortfolioPanel(portfolio, profile);
     hasNextPage = Boolean(portfolio?.holdings?.length === PORTFOLIO_PAGE_SIZE);
   } else if (tab === "logs") {
-    const offset = (page - 1) * PAGE_SIZE;
-    const logRows = await runQuery(`
-      SELECT
-        block_num,
-        block_timestamp,
-        log_idx,
-        tx_idx,
-        encode(tx_hash, 'hex') AS tx_hash,
-        encode(address, 'hex') AS contract,
-        encode(topic0, 'hex') AS topic0,
-        encode(topic1, 'hex') AS topic1,
-        encode(topic2, 'hex') AS topic2,
-        encode(topic3, 'hex') AS topic3,
-        CASE
-          WHEN address = decode('${body}', 'hex') THEN 'emitted'
-          WHEN topic1 = decode('${padded}', 'hex') OR topic2 = decode('${padded}', 'hex') OR topic3 = decode('${padded}', 'hex') THEN 'indexed'
-          ELSE 'related'
-        END AS relation
-      FROM logs
-      WHERE address = decode('${body}', 'hex')
-         OR topic1 = decode('${padded}', 'hex')
-         OR topic2 = decode('${padded}', 'hex')
-         OR topic3 = decode('${padded}', 'hex')
-      ORDER BY block_num DESC, log_idx DESC
-      LIMIT ${PAGE_SIZE}
-      OFFSET ${offset}
-    `);
+    const logRows = await runNamed("address_logs", { address: body, page });
 
     panelTitle = "Logs";
     panelSubtitle = `${formatNumber(summary.related_logs || 0)} related log row(s)`;
     panelBody = renderAddressLogsTable(logRows);
     hasNextPage = logRows.length === PAGE_SIZE;
   } else if (tab === "kaspa") {
-    const offset = (page - 1) * PAGE_SIZE;
-    const entryRows = await runQuery(`
-      WITH withdrawal_rows AS (
-        SELECT
-          encode(COALESCE(e.kaspa_txid, p.kaspa_txid), 'hex') AS kaspa_txid,
-          w.amount_sompi,
-          COALESCE(e.created_at, p.accepted_at) AS created_at,
-          p.promote_after,
-          w.block_num AS l2_block_num,
-          w.idx AS l2_withdrawal_idx,
-          w.withdrawal_index,
-          w.amount_gwei,
-          CASE
-            WHEN e.kaspa_txid IS NOT NULL THEN 'final'
-            WHEN p.kaspa_txid IS NOT NULL THEN 'pending'
-            ELSE 'missing'
-          END AS provenance_status,
-          'allocation' AS row_kind
-        FROM l2_withdrawals w
-        LEFT JOIN LATERAL (
-          SELECT kaspa_txid, created_at
-          FROM kaspa_entries e
-          WHERE substring(e.kaspa_txid FROM 25 FOR 8) = w.index_le
-            AND e.recipient = w.address
-            AND e.amount_sompi = w.amount_sompi
-          ORDER BY e.created_at DESC, e.kaspa_txid DESC
-          LIMIT 1
-        ) e ON true
-        LEFT JOIN LATERAL (
-          SELECT kaspa_txid, accepted_at, promote_after
-          FROM kaspa_pending_entries p
-          WHERE substring(p.kaspa_txid FROM 25 FOR 8) = w.index_le
-            AND p.recipient = w.address
-            AND p.amount_sompi = w.amount_sompi
-          ORDER BY p.promote_after ASC, p.kaspa_txid DESC
-          LIMIT 1
-        ) p ON e.kaspa_txid IS NULL
-        WHERE w.address = decode('${body}', 'hex')
-      ),
-      final_entry_rows AS (
-        SELECT
-          encode(e.kaspa_txid, 'hex') AS kaspa_txid,
-          e.amount_sompi,
-          e.created_at,
-          NULL::timestamptz AS promote_after,
-          NULL::bigint AS l2_block_num,
-          NULL::integer AS l2_withdrawal_idx,
-          NULL::text AS withdrawal_index,
-          NULL::bigint AS amount_gwei,
-          'final' AS provenance_status,
-          'entry' AS row_kind
-        FROM kaspa_entries e
-        LEFT JOIN LATERAL (
-          SELECT true AS matched
-          FROM l2_withdrawals w
-          WHERE w.index_le = substring(e.kaspa_txid FROM 25 FOR 8)
-            AND w.address = e.recipient
-            AND w.amount_sompi = e.amount_sompi
-          LIMIT 1
-        ) w ON true
-        WHERE e.recipient = decode('${body}', 'hex')
-          AND w.matched IS NULL
-      ),
-      pending_entry_rows AS (
-        SELECT
-          encode(p.kaspa_txid, 'hex') AS kaspa_txid,
-          p.amount_sompi,
-          p.accepted_at AS created_at,
-          p.promote_after,
-          NULL::bigint AS l2_block_num,
-          NULL::integer AS l2_withdrawal_idx,
-          NULL::text AS withdrawal_index,
-          NULL::bigint AS amount_gwei,
-          'pending' AS provenance_status,
-          'entry' AS row_kind
-        FROM kaspa_pending_entries p
-        LEFT JOIN LATERAL (
-          SELECT true AS matched
-          FROM l2_withdrawals w
-          WHERE w.index_le = substring(p.kaspa_txid FROM 25 FOR 8)
-            AND w.address = p.recipient
-            AND w.amount_sompi = p.amount_sompi
-          LIMIT 1
-        ) w ON true
-        WHERE p.recipient = decode('${body}', 'hex')
-          AND w.matched IS NULL
-      )
-      SELECT
-        kaspa_txid,
-        amount_sompi,
-        created_at,
-        promote_after,
-        l2_block_num,
-        l2_withdrawal_idx,
-        withdrawal_index,
-        amount_gwei,
-        provenance_status,
-        row_kind
-      FROM (
-        SELECT * FROM withdrawal_rows
-        UNION ALL
-        SELECT * FROM final_entry_rows
-        UNION ALL
-        SELECT * FROM pending_entry_rows
-      ) rows
-      ORDER BY l2_block_num DESC NULLS LAST, created_at DESC NULLS LAST, kaspa_txid DESC NULLS LAST
-      LIMIT ${PAGE_SIZE}
-      OFFSET ${offset}
-    `);
+    const entryRows = await runNamed("address_kaspa_entries", { address: body, page });
 
     panelTitle = "Kaspa L1 provenance";
     panelSubtitle = `${formatNumber(summary.l2_withdrawal_count || 0)} L2 allocation row(s), ${formatNumber(summary.kaspa_entry_count || 0)} final and ${formatNumber(summary.kaspa_pending_entry_count || 0)} pending Kaspa entry row(s)`;
@@ -1158,18 +801,7 @@ async function renderAddressPage(address, requestedTab, page) {
     hasNextPage = entryRows.length === PAGE_SIZE;
   } else if (tab === "contract") {
     const [contractLogs, methods, verification] = await Promise.all([
-      runQuery(`
-        SELECT
-          block_num,
-          block_timestamp,
-          log_idx,
-          encode(tx_hash, 'hex') AS tx_hash,
-          encode(topic0, 'hex') AS topic0
-        FROM logs
-        WHERE address = decode('${body}', 'hex')
-        ORDER BY block_num DESC, log_idx DESC
-        LIMIT 12
-      `),
+      runNamed("contract_recent_logs", { address: body }),
       tryFetchExplorerJson(
         `/explore/api/contract/${address}/methods?chainId=${encodeURIComponent(state.chainId)}&page=${page}&limit=${CONTRACT_METHOD_PAGE_SIZE}`,
       ),
@@ -1187,16 +819,7 @@ async function renderAddressPage(address, requestedTab, page) {
     hasNextPage = Boolean(methods?.methods?.length === CONTRACT_METHOD_PAGE_SIZE);
   } else {
     const [tokenSummaryRows, tokenView, tokenTransfers, tokenApprovals] = await Promise.all([
-      runQuery(`
-        SELECT
-          (SELECT COUNT(*) FROM logs WHERE address = decode('${body}', 'hex') AND topic0 = decode('${hexBody(TOPICS.transfer)}', 'hex')) AS transfer_count,
-          (SELECT COUNT(*) FROM logs WHERE address = decode('${body}', 'hex') AND topic0 = decode('${hexBody(TOPICS.approval)}', 'hex')) AS approval_count,
-          (SELECT COUNT(*) FROM (
-            SELECT DISTINCT topic1 FROM logs WHERE address = decode('${body}', 'hex') AND topic0 = decode('${hexBody(TOPICS.transfer)}', 'hex') AND topic1 IS NOT NULL
-            UNION
-            SELECT DISTINCT topic2 FROM logs WHERE address = decode('${body}', 'hex') AND topic0 = decode('${hexBody(TOPICS.transfer)}', 'hex') AND topic2 IS NOT NULL
-          ) AS token_participants) AS participant_count
-      `),
+      runNamed("token_summary", { address: body }),
       tryFetchExplorerJson(
         `/explore/api/token/${address}/holders?chainId=${encodeURIComponent(state.chainId)}&page=${page}&limit=${TOKEN_HOLDER_PAGE_SIZE}`,
       ),
@@ -3217,13 +2840,16 @@ function setDocumentTitle(title) {
   document.title = title;
 }
 
-async function runQuery(sql) {
+async function runNamed(name, params = {}) {
   if (!state.chainId) {
     throw new Error("No chain ID is configured.");
   }
 
-  const url = `/query?chainId=${encodeURIComponent(state.chainId)}&sql=${encodeURIComponent(compactSql(sql))}`;
-  const response = await fetch(url);
+  const search = new URLSearchParams({ chainId: String(state.chainId) });
+  for (const [key, value] of Object.entries(params)) {
+    search.set(key, String(value));
+  }
+  const response = await fetch(`/explore/api/q/${name}?${search}`);
   const payload = await safeJson(response);
 
   if (!response.ok || !payload?.ok) {
@@ -3274,10 +2900,6 @@ function rowsToObjects(columns, rows) {
     });
     return record;
   });
-}
-
-function compactSql(sql) {
-  return sql.replace(/\s+/g, " ").trim();
 }
 
 function normalizeHex(value) {
