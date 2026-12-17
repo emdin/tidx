@@ -328,13 +328,14 @@ fn reject_hidden_calls(stmt: &Statement) -> Result<()> {
             let Some(data_type) = cast_to else {
                 return ControlFlow::Continue(());
             };
-            if any_type(data_type, &is_catalog_lookup_type) {
+            if find_type(data_type, &is_catalog_lookup_type).is_some() {
                 return ControlFlow::Break(
                     "Casts to reg* catalog types are not allowed".to_string(),
                 );
             }
-            if any_type(data_type, &is_unmodeled_type) {
-                return ControlFlow::Break(format!("Casts to type '{data_type}' are not allowed"));
+            // The name only: the modifiers are the caller's raw text.
+            if let Some(DataType::Custom(name, _)) = find_type(data_type, &is_unmodeled_type) {
+                return ControlFlow::Break(format!("Casts to type '{name}' are not allowed"));
             }
             ControlFlow::Continue(())
         }
@@ -424,26 +425,31 @@ fn is_unmodeled_type(data_type: &DataType) -> bool {
     !(decimal256 && scale)
 }
 
-/// Whether `pred` holds for `data_type` or any type nested in it (through
-/// arrays and wrappers), not field names or literal arguments such as time
-/// zones and enum labels.
-fn any_type(data_type: &DataType, pred: &dyn Fn(&DataType) -> bool) -> bool {
-    pred(data_type)
-        || match data_type {
-            DataType::Array(
-                ArrayElemTypeDef::AngleBracket(inner)
-                | ArrayElemTypeDef::SquareBracket(inner, _)
-                | ArrayElemTypeDef::Parenthesis(inner),
-            )
-            | DataType::Nullable(inner)
-            | DataType::LowCardinality(inner) => any_type(inner, pred),
-            DataType::Map(key, value) => any_type(key, pred) || any_type(value, pred),
-            DataType::Tuple(fields) | DataType::Struct(fields, _) => {
-                fields.iter().any(|f| any_type(&f.field_type, pred))
-            }
-            DataType::Nested(columns) => columns.iter().any(|c| any_type(&c.data_type, pred)),
-            _ => false,
+/// The first of `data_type` and the types nested in it (through arrays and
+/// wrappers) for which `pred` holds; not field names or literal arguments such
+/// as time zones and enum labels.
+fn find_type<'a>(
+    data_type: &'a DataType,
+    pred: &dyn Fn(&DataType) -> bool,
+) -> Option<&'a DataType> {
+    if pred(data_type) {
+        return Some(data_type);
+    }
+    match data_type {
+        DataType::Array(
+            ArrayElemTypeDef::AngleBracket(inner)
+            | ArrayElemTypeDef::SquareBracket(inner, _)
+            | ArrayElemTypeDef::Parenthesis(inner),
+        )
+        | DataType::Nullable(inner)
+        | DataType::LowCardinality(inner) => find_type(inner, pred),
+        DataType::Map(key, value) => find_type(key, pred).or_else(|| find_type(value, pred)),
+        DataType::Tuple(fields) | DataType::Struct(fields, _) => {
+            fields.iter().find_map(|f| find_type(&f.field_type, pred))
         }
+        DataType::Nested(columns) => columns.iter().find_map(|c| find_type(&c.data_type, pred)),
+        _ => None,
+    }
 }
 
 fn extract_cte_names(query: &Query) -> HashSet<String> {

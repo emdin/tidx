@@ -83,10 +83,17 @@ fn casts_only_to_types_the_filter_models() {
     }
 }
 
+/// It names the type but does not echo the modifiers, which are raw text.
 #[test]
 fn the_refusal_names_the_type() {
-    let err = postgres("SELECT CAST(NULL AS public.blocks) AS r").unwrap_err().to_string();
-    assert!(err.contains("public.blocks"), "{err}");
+    let err = postgres("SELECT CAST(NULL AS public.blocks) AS r")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("'public.blocks'"), "{err}");
+    let err = postgres("SELECT ARRAY[1]::foo('a), 2 AS b --')[] AS z")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("'foo'") && !err.contains("AS b"), "{err}");
 }
 
 /// What the explorer, sentinel and the other clients cast to.
