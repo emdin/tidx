@@ -1,5 +1,6 @@
 mod explorer;
 mod explorer_api;
+mod explorer_queries;
 mod query_keys;
 mod rate_limit;
 mod tables;
@@ -16,7 +17,7 @@ use tokio::sync::RwLock;
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Extension, Query, State},
+    extract::{ConnectInfo, Extension, Path, Query, State},
     http::{HeaderMap, Method, StatusCode, header},
     middleware,
     response::{
@@ -560,6 +561,7 @@ fn build_router(state: AppState) -> Router<()> {
             "/explore/api/admin/capabilities",
             get(explorer_api::admin_capabilities),
         )
+        .route("/explore/api/q/{name}", get(handle_explorer_query))
         .route("/explore/api/search", get(explorer_api::search))
         .route("/explore/api/contracts", get(explorer_api::contracts))
         .route("/explore/api/tokens", get(explorer_api::tokens))
@@ -957,6 +959,42 @@ async fn handle_query(
     }
     let signatures = extract_signatures(uri.query());
     dispatch_query(state, params, signatures, client, headers).await
+}
+
+/// One of the explorer page's fixed queries (`explorer_queries`). No API key:
+/// the page is public and sends no SQL of its own. Same rate limit, database
+/// role and row and time limits as `/query`.
+async fn handle_explorer_query(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(params): Query<explorer_queries::NamedParams>,
+) -> Response {
+    let client = query_client(&state, peer, &headers);
+    if let Err(refused) = check_query_rate(&state, client) {
+        return refused.into_response();
+    }
+    let sql = match explorer_queries::render(&name, &params) {
+        Ok(sql) => sql,
+        Err(e) => {
+            // The page never sends these, so count them like a refused query.
+            if let (Some(limiter), Some(client)) = (&state.rejected_limiter, client) {
+                limiter.charge(client, std::time::Instant::now());
+            }
+            return ApiError::BadRequest(e.to_string()).into_response();
+        }
+    };
+    let params = QueryParams {
+        sql,
+        chain_id: params.chain_id.unwrap_or(state.default_chain_id),
+        live: false,
+        timeout_ms: None,
+        limit: default_limit(),
+        engine: None,
+        signature: Vec::new(),
+    };
+    handle_query_once(state, params, Vec::new(), client).await
 }
 
 /// POST variant of `/query`. Long SQL (joins, big `IN (...)` lists) overruns
