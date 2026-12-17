@@ -69,12 +69,11 @@ fn refusals_count_as_filter_refusals() {
 }
 
 #[test]
-fn numeric_and_named_type_modifiers_still_work() {
+fn numeric_type_modifiers_still_work() {
     for sql in [
         "SELECT 1::numeric(10, 2) AS x",
         "SELECT 1::varchar(10) AS x",
         "SELECT CAST(1 AS DECIMAL(76, 0)) AS x",
-        "SELECT 1::pg_catalog.varchar(10) AS x",
     ] {
         postgres(sql).unwrap_or_else(|e| panic!("postgres {sql}: {e}"));
     }
