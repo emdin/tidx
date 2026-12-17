@@ -290,7 +290,7 @@ fn reject_hidden_calls(stmt: &Statement) -> Result<()> {
         // SETTINGS would let a caller change ClickHouse settings under readonly=2.
         fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
             if let Some(with) = &query.with {
-                if let Some(cte) = with.cte_tables.iter().find(|cte| is_system_name(&cte.alias.name)) {
+                if let Some(cte) = with.cte_tables.iter().find(|cte| is_forbidden_cte_name(&cte.alias.name)) {
                     return ControlFlow::Break(format!("CTE name '{}' is not allowed", cte.alias.name.value));
                 }
             }
@@ -328,15 +328,14 @@ fn reject_hidden_calls(stmt: &Statement) -> Result<()> {
             let Some(data_type) = cast_to else {
                 return ControlFlow::Continue(());
             };
-            if any_type(data_type, &is_catalog_lookup_type) {
+            if find_type(data_type, &is_catalog_lookup_type).is_some() {
                 return ControlFlow::Break(
                     "Casts to reg* catalog types are not allowed".to_string(),
                 );
             }
-            if any_type(data_type, &has_text_modifier) {
-                return ControlFlow::Break(
-                    "Type modifiers must be numbers or plain type names".to_string(),
-                );
+            // The name only: the modifiers are the caller's raw text.
+            if let Some(DataType::Custom(name, _)) = find_type(data_type, &is_unmodeled_type) {
+                return ControlFlow::Break(format!("Casts to type '{name}' are not allowed"));
             }
             ControlFlow::Continue(())
         }
@@ -401,44 +400,56 @@ fn is_catalog_lookup_type(data_type: &DataType) -> bool {
     }
 }
 
-/// sqlparser keeps a modifier given as a string or a quoted name as the raw
-/// text and writes it back out unquoted, so `1::foo('<sql>')` became SQL when
-/// the server re-rendered the query (2026-12-16). Modifiers that mean anything
-/// (`numeric(10, 2)`, ClickHouse `Nullable(String)`) are numbers or names.
-fn has_text_modifier(data_type: &DataType) -> bool {
-    let plain = |m: &String| {
-        let mut chars = m.chars();
-        match chars.next() {
-            Some(c) if c.is_ascii_digit() => m.chars().all(|c| c.is_ascii_digit()),
-            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-                chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-            }
-            _ => false,
-        }
+/// Casts may only name types sqlparser models (`bigint`, `numeric(10, 2)`,
+/// `timestamptz`, ClickHouse `UInt256`, `Nullable(String)`, ...). Any other
+/// name is kept with its modifiers as raw text, written back without their
+/// quotes: `1::foo('<sql>')` became SQL when the server re-rendered the query
+/// (2026-12-16), and `foo('x')` still reached the database as `foo(x)`
+/// (2026-12-17). Such a name can also be a table's row type, which tells a
+/// caller whether that table exists. No `/query` client cast to one; the one
+/// exception kept is ClickHouse `Decimal256(S)`.
+fn is_unmodeled_type(data_type: &DataType) -> bool {
+    let DataType::Custom(name, modifiers) = data_type else {
+        return false;
     };
-    matches!(data_type, DataType::Custom(_, modifiers) if !modifiers.iter().all(plain))
+    let decimal256 = match name.0.as_slice() {
+        [part] => part
+            .as_ident()
+            .is_some_and(|i| i.quote_style.is_none() && i.value.eq_ignore_ascii_case("decimal256")),
+        _ => false,
+    };
+    let scale = match modifiers.as_slice() {
+        [m] => !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    };
+    !(decimal256 && scale)
 }
 
-/// Whether `pred` holds for `data_type` or any type nested in it (through
-/// arrays and wrappers), not field names or literal arguments such as time
-/// zones and enum labels.
-fn any_type(data_type: &DataType, pred: &dyn Fn(&DataType) -> bool) -> bool {
-    pred(data_type)
-        || match data_type {
-            DataType::Array(
-                ArrayElemTypeDef::AngleBracket(inner)
-                | ArrayElemTypeDef::SquareBracket(inner, _)
-                | ArrayElemTypeDef::Parenthesis(inner),
-            )
-            | DataType::Nullable(inner)
-            | DataType::LowCardinality(inner) => any_type(inner, pred),
-            DataType::Map(key, value) => any_type(key, pred) || any_type(value, pred),
-            DataType::Tuple(fields) | DataType::Struct(fields, _) => {
-                fields.iter().any(|f| any_type(&f.field_type, pred))
-            }
-            DataType::Nested(columns) => columns.iter().any(|c| any_type(&c.data_type, pred)),
-            _ => false,
+/// The first of `data_type` and the types nested in it (through arrays and
+/// wrappers) for which `pred` holds; not field names or literal arguments such
+/// as time zones and enum labels.
+fn find_type<'a>(
+    data_type: &'a DataType,
+    pred: &dyn Fn(&DataType) -> bool,
+) -> Option<&'a DataType> {
+    if pred(data_type) {
+        return Some(data_type);
+    }
+    match data_type {
+        DataType::Array(
+            ArrayElemTypeDef::AngleBracket(inner)
+            | ArrayElemTypeDef::SquareBracket(inner, _)
+            | ArrayElemTypeDef::Parenthesis(inner),
+        )
+        | DataType::Nullable(inner)
+        | DataType::LowCardinality(inner) => find_type(inner, pred),
+        DataType::Map(key, value) => find_type(key, pred).or_else(|| find_type(value, pred)),
+        DataType::Tuple(fields) | DataType::Struct(fields, _) => {
+            fields.iter().find_map(|f| find_type(&f.field_type, pred))
         }
+        DataType::Nested(columns) => columns.iter().find_map(|c| find_type(&c.data_type, pred)),
+        _ => None,
+    }
 }
 
 fn extract_cte_names(query: &Query) -> HashSet<String> {
@@ -465,8 +476,28 @@ fn is_system_name(ident: &Ident) -> bool {
     lower.starts_with("pg_") || lower == "information_schema" || lower == "system"
 }
 
+/// Date and time keywords PostgreSQL also evaluates when written bare.
+const BARE_TIME_KEYWORDS: &[&str] = &[
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+];
+
+/// PostgreSQL evaluates the bare keywords as a function wherever it reads them
+/// unquoted, a FROM clause included (`SELECT * FROM current_user` returns the
+/// role). A CTE given one of those names, quoted, made the filter take
+/// `FROM current_user` for that CTE (2026-12-17).
+fn is_forbidden_cte_name(ident: &Ident) -> bool {
+    let lower = ident.value.to_lowercase();
+    is_system_name(ident)
+        || SESSION_KEYWORDS.contains(&lower.as_str())
+        || BARE_TIME_KEYWORDS.contains(&lower.as_str())
+}
+
 fn check_cte_name(name: &Ident) -> Result<()> {
-    if is_system_name(name) {
+    if is_forbidden_cte_name(name) {
         return Err(anyhow!("CTE name '{}' is not allowed", name.value));
     }
     Ok(())
