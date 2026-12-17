@@ -1,5 +1,6 @@
 mod explorer;
 mod explorer_api;
+mod query_keys;
 mod rate_limit;
 mod tables;
 mod views;
@@ -80,6 +81,8 @@ pub struct AppState {
     pub rejected_limiter: Option<Arc<RateLimiter>>,
     /// Shared secret the admin endpoints require on top of the IP check.
     pub admin_token: AdminToken,
+    /// API keys `/query` accepts; `None` when no key file is configured.
+    pub query_keys: Option<Arc<query_keys::QueryKeys>>,
     /// Per-chain `Indexed`, refreshed at most every `FRESHNESS_TTL`.
     pub freshness: Freshness,
 }
@@ -455,6 +458,7 @@ pub fn router_with_options(
         query_limiter: query_limiter(http_config),
         rejected_limiter: rejected_limiter(http_config),
         admin_token: AdminToken::from_config(http_config),
+        query_keys: query_keys(http_config),
         query_pools: Arc::new(RwLock::new(pools.clone())),
         pools: Arc::new(RwLock::new(pools)),
         write_pools: Arc::new(RwLock::new(write_pools)),
@@ -489,6 +493,7 @@ pub fn router_shared(
         query_limiter: query_limiter(http_config),
         rejected_limiter: rejected_limiter(http_config),
         admin_token: AdminToken::from_config(http_config),
+        query_keys: query_keys(http_config),
         pools,
         query_pools,
         write_pools,
@@ -503,6 +508,13 @@ pub fn router_shared(
     };
 
     build_router(state)
+}
+
+fn query_keys(http_config: &HttpConfig) -> Option<Arc<query_keys::QueryKeys>> {
+    http_config
+        .query_keys_file
+        .as_ref()
+        .map(|path| Arc::new(query_keys::QueryKeys::new(path)))
 }
 
 fn rejected_limiter(http_config: &HttpConfig) -> Option<Arc<RateLimiter>> {
@@ -938,11 +950,13 @@ async fn handle_query(
     Query(params): Query<QueryParams>,
 ) -> Response {
     let client = query_client(&state, peer, &headers);
-    if let Err(limited) = check_query_rate(&state, client) {
-        return limited.into_response();
+    if let Err(refused) =
+        check_query_rate(&state, client).and_then(|()| check_query_key(&state, &headers, client))
+    {
+        return refused.into_response();
     }
     let signatures = extract_signatures(uri.query());
-    dispatch_query(state, params, signatures, client).await
+    dispatch_query(state, params, signatures, client, headers).await
 }
 
 /// POST variant of `/query`. Long SQL (joins, big `IN (...)` lists) overruns
@@ -959,15 +973,17 @@ async fn handle_query_post(
     Json(params): Json<QueryParams>,
 ) -> Response {
     let client = query_client(&state, peer, &headers);
-    if let Err(limited) = check_query_rate(&state, client) {
-        return limited.into_response();
+    if let Err(refused) =
+        check_query_rate(&state, client).and_then(|()| check_query_key(&state, &headers, client))
+    {
+        return refused.into_response();
     }
     // Signatures may arrive in the JSON body (`signature`) and/or as `?signature=`
     // URL params; merge both so a POST body signature is honored (previously it
     // was silently dropped and `FROM <EventName>` failed as "table not allowed").
     let mut signatures = extract_signatures(uri.query());
     signatures.extend_from_slice(&params.signature);
-    dispatch_query(state, params, signatures, client).await
+    dispatch_query(state, params, signatures, client, headers).await
 }
 
 /// The client the `/query` limits are counted against: the real caller behind
@@ -1003,6 +1019,58 @@ fn check_query_rate(state: &AppState, client: Option<IpAddr>) -> Result<(), ApiE
     Ok(())
 }
 
+/// The API key check, after the rate limits so a flood of guesses is limited
+/// like any other. A wrong key costs the client one refusal from its
+/// allowance, as a refused query does.
+fn check_query_key(
+    state: &AppState,
+    headers: &HeaderMap,
+    client: Option<IpAddr>,
+) -> Result<(), ApiError> {
+    use query_keys::{Caller, KeyError};
+    let Some(keys) = &state.query_keys else {
+        return Ok(());
+    };
+    match keys.check(headers) {
+        Ok(Caller::Key(name)) => {
+            crate::metrics::record_query_caller(&name);
+            Ok(())
+        }
+        Ok(Caller::Anonymous) => {
+            crate::metrics::record_query_caller("anonymous");
+            Ok(())
+        }
+        Err(e @ KeyError::Invalid) => {
+            crate::metrics::record_query_caller("invalid_key");
+            if let (Some(limiter), Some(client)) = (&state.rejected_limiter, client) {
+                limiter.charge(client, std::time::Instant::now());
+            }
+            Err(ApiError::Unauthorized(key_error_text(e).to_string()))
+        }
+        Err(e @ KeyError::Required) => {
+            crate::metrics::record_query_caller("no_key");
+            Err(ApiError::Unauthorized(key_error_text(e).to_string()))
+        }
+        Err(e @ KeyError::Unavailable) => Err(ApiError::Unavailable(key_error_text(e).to_string())),
+    }
+}
+
+/// A live stream outlives the request that opened it, so its key is checked
+/// again before each update: revoking the key, or requiring one, ends it.
+fn live_key_error(state: &AppState, headers: &HeaderMap) -> Option<&'static str> {
+    let keys = state.query_keys.as_ref()?;
+    keys.check(headers).err().map(key_error_text)
+}
+
+fn key_error_text(e: query_keys::KeyError) -> &'static str {
+    use query_keys::KeyError;
+    match e {
+        KeyError::Invalid => "Invalid API key",
+        KeyError::Required => "/query needs an API key: send Authorization: Bearer <key>",
+        KeyError::Unavailable => "/query is temporarily unavailable",
+    }
+}
+
 /// Counts a query the SQL filter refused against the client's allowance.
 /// Database errors and timeouts are not refusals and cost nothing.
 fn note_if_rejected(state: &AppState, client: Option<IpAddr>, e: &anyhow::Error) {
@@ -1018,6 +1086,7 @@ async fn dispatch_query(
     params: QueryParams,
     signatures: Vec<String>,
     client: Option<IpAddr>,
+    headers: HeaderMap,
 ) -> Response {
     if params.live {
         if params.engine.as_deref() == Some("clickhouse") {
@@ -1025,7 +1094,7 @@ async fn dispatch_query(
                 "engine=clickhouse is not supported with live=true (use PostgreSQL for real-time streaming)".to_string()
             ).into_response();
         }
-        handle_query_live(state, params, signatures, client)
+        handle_query_live(state, params, signatures, client, headers)
             .await
             .into_response()
     } else {
@@ -1170,6 +1239,7 @@ async fn handle_query_live(
     params: QueryParams,
     signatures: Vec<String>,
     client: Option<IpAddr>,
+    headers: HeaderMap,
 ) -> Sse<KeepAliveStream<SseStream>> {
     let pool = match state.get_query_pool(Some(params.chain_id)).await {
         Some(p) => p,
@@ -1231,6 +1301,13 @@ async fn handle_query_live(
         loop {
             match rx.recv().await {
                 Ok(update) => {
+                    if let Some(error) = live_key_error(&state, &headers) {
+                        yield Ok(SseEvent::default()
+                            .event("error")
+                            .json_data(serde_json::json!({ "ok": false, "error": error }))
+                            .unwrap());
+                        return;
+                    }
                     if update.block_num <= last_block_num {
                         continue;
                     }
@@ -1397,6 +1474,9 @@ pub enum ApiError {
     /// The client used up its allowance of refused queries; seconds until it
     /// may retry.
     TooManyRejected(u64),
+    /// 401 with `WWW-Authenticate: Bearer`.
+    Unauthorized(String),
+    Unavailable(String),
 }
 
 impl std::fmt::Display for ApiError {
@@ -1408,6 +1488,8 @@ impl std::fmt::Display for ApiError {
             ApiError::Internal(msg) => write!(f, "{msg}"),
             ApiError::Forbidden(msg) => write!(f, "{msg}"),
             ApiError::NotFound(msg) => write!(f, "{msg}"),
+            ApiError::Unauthorized(msg) => write!(f, "{msg}"),
+            ApiError::Unavailable(msg) => write!(f, "{msg}"),
             ApiError::TooManyRequests(retry_after) => {
                 write!(f, "Rate limit exceeded; retry in {retry_after}s")
             }
@@ -1428,6 +1510,16 @@ impl IntoResponse for ApiError {
             ApiError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
             ApiError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            ApiError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
+            ApiError::Unauthorized(msg) => {
+                let body = serde_json::json!({ "ok": false, "error": msg });
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Bearer")],
+                    Json(body),
+                )
+                    .into_response();
+            }
             ApiError::TooManyRequests(retry_after) | ApiError::TooManyRejected(retry_after) => {
                 let body = serde_json::json!({
                     "ok": false,
@@ -1471,6 +1563,7 @@ mod tests {
             query_limiter: None,
             rejected_limiter: None,
             admin_token: AdminToken::NotRequired,
+            query_keys: None,
         }
     }
 
