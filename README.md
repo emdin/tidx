@@ -224,7 +224,8 @@ The script is idempotent: it also strips extra attributes and role memberships f
 ├── query_rate_limit_burst  u32       = 0            Requests allowed at once before the rate applies (0 = per_minute)
 ├── query_rate_limit_exempt string[]  = []           Client CIDRs (or bare IPs) never rate-limited, by either /query limit
 ├── query_rejected_limit_per_hour u32 = 0            Per-client allowance for /query requests the SQL filter refuses (0 = off). Once used up, every /query from that client gets 429 until it refills. Queries that pass the filter never count
-└── query_rejected_limit_burst u32    = 0            Refusals allowed at once before the hourly rate applies (0 = per_hour)
+├── query_rejected_limit_burst u32    = 0            Refusals allowed at once before the hourly rate applies (0 = per_hour)
+└── query_keys_file         string    (optional)     API key list for /query; see "API keys" below
 
 [prometheus]                                       Prometheus metrics server
 ├── enabled                 bool      = true         Enable metrics endpoint
@@ -421,6 +422,48 @@ POST /views                                              Create view (trusted IP
 DELETE /views/{name}?chainId=                            Delete view (trusted IP only)
 GET  /metrics                                            Prometheus metrics
 ```
+
+### API keys
+
+With `query_keys_file` set, `/query` checks `Authorization: Bearer <key>`:
+
+| Request | `required = false` | `required = true` |
+|---|---|---|
+| Listed key | runs | runs |
+| `Authorization` header without a listed key | 401 | 401 |
+| No `Authorization` header | runs | 401 |
+
+The file lists each key's SHA-256 hash, never the key itself:
+
+```toml
+required = false
+
+[keys]
+analytics = "<sha256 hex of the key>"   # name: 1-64 of A-Z a-z 0-9 _ - .
+```
+
+```bash
+key="tidx_$(openssl rand -hex 32)"
+printf '%s' "$key" | sha256sum   # the hash for the file; give $key to the client
+```
+
+The file is read again on every `/query` request, so adding, revoking and
+requiring keys needs no restart. Replace it atomically (write a new file, then
+rename it over the old one), or a request may read it half-written. A list
+with a mistake (unknown field, bad hash, duplicate hash) is not loaded: the
+previous list stays in force and the error is logged. If no list has ever
+loaded, `/query` answers 503. A wrong key counts against
+`query_rejected_limit_*` like a refused query. `tidx_query_requests_total`
+counts requests by caller: key name, `anonymous`, `invalid_key` or `no_key`.
+
+A live stream (`live=true`) checks its key again before each update, so
+revoking the key or requiring one also ends streams that are already open.
+
+The built-in explorer (`/explore`) calls `/query` from the browser, which
+can't keep a key secret, so `required = true` breaks its pages. To move
+clients over without breaking them: start with `required = false`, give each
+client its key, make sure nothing still needs keyless access (the explorer
+included), wait until `anonymous` stops growing, then set `required = true`.
 
 ### Views API
 

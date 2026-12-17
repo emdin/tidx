@@ -3,6 +3,12 @@ use std::time::Instant;
 
 // Per-chain metrics with chain_id label
 
+/// `/query` requests by caller: a key name, `anonymous`, `invalid_key` or
+/// `no_key`. Only counted when a key file is configured.
+pub fn record_query_caller(caller: &str) {
+    counter!("tidx_query_requests_total", "caller" => caller.to_string()).increment(1);
+}
+
 pub fn record_blocks_indexed(chain_id: u64, count: u64) {
     let labels = [("chain_id", chain_id.to_string())];
     counter!("tidx_blocks_indexed_total", &labels).increment(count);

@@ -59,6 +59,7 @@ metrics-exporter-prometheus = { version = "0.16", default-features = false, feat
 
 # Crypto
 sha3 = "0.10"
+sha2 = "0.10"
 
 # Kaspa L1 provenance
 kaspa-rpc-core = { git = "https://github.com/kaspanet/rusty-kaspa.git", tag = "v1.1.0" }

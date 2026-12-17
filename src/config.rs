@@ -77,6 +77,15 @@ pub struct HttpConfig {
     /// variable is unset or empty, every admin call is denied.
     #[serde(default)]
     pub admin_token_env: Option<String>,
+
+    /// TOML file listing the API keys `/query` accepts, by SHA-256 hash, and
+    /// whether a key is `required`. Re-read on every `/query` request, so
+    /// keys can be added, revoked or required without a restart. A request
+    /// with an `Authorization` header must carry a listed key. When the file
+    /// can't be read or has a mistake, the last good list stays in force; if
+    /// there never was one, `/query` answers 503.
+    #[serde(default)]
+    pub query_keys_file: Option<String>,
 }
 
 impl Default for HttpConfig {
@@ -93,6 +102,7 @@ impl Default for HttpConfig {
             query_rejected_limit_per_hour: 0,
             query_rejected_limit_burst: 0,
             admin_token_env: None,
+            query_keys_file: None,
         }
     }
 }
